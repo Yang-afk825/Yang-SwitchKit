@@ -869,7 +869,7 @@ class App(tk.Tk):
 
         cfg = aicfg.load()
         if not cfg.ready():
-            self._set_ai_error("还没配置接口和密钥，去「AI 助手」页右上角设置")
+            self._set_ai_error("还没配置接口地址和模型名，去「AI 助手」页右上角设置")
             return
 
         known = advise.known_titles(self._last_audit,

@@ -316,7 +316,7 @@ class AIPage:
         elif cfg.ready():
             text = f"在线模式 · {cfg.model}"
         else:
-            text = "纯离线模式 · 点右上角「设置」填密钥就能用，其它页签不受影响"
+            text = "纯离线模式 · 点右上角「设置」填地址和模型名就能用，其它页签不受影响"
 
         self.mode_label.configure(text=text)
 
@@ -420,11 +420,11 @@ class AIPage:
 
         if not cfg.ready():
             self._clear()
-            self._write_intent("这一页要联网才能用，还没配置接口和密钥。", "warn")
+            self._write_intent("这一页要联网才能用，还没配置接口地址和模型名。", "warn")
             self._write_intent("", "body")
-            self._write_intent("点右上角「设置」填好接口地址、模型名和密钥。地址填 "
-                               "OpenAI 兼容的就行，DeepSeek、通义、智谱、本地 ollama "
-                               "都能用。", "body")
+            self._write_intent("点右上角「设置」填好接口地址、模型名，云端 API 再填密钥。"
+                               "地址填 OpenAI 兼容的就行，DeepSeek、通义、智谱、"
+                               "本地 ollama 都能用；ollama 的密钥留空即可。", "body")
             self._write_intent("", "body")
             self._write_intent("不配置也不影响使用：参数可以手填，命令照常生成，"
                                "「配置体检」里的安全体检和语法校对也都能跑。", "dim")
@@ -829,7 +829,7 @@ class SettingsDialog(tk.Toplevel):
         rows = (
             ("接口地址", "base_url",
              "OpenAI 兼容的地址。DeepSeek 用 https://api.deepseek.com/v1，"
-             "本地 ollama 用 http://localhost:11434/v1"),
+             "本地 ollama 填 http://localhost:11434 就行（/v1 可省）"),
             ("模型名", "model", "如 deepseek-chat、qwen-plus、llama3.1"),
         )
         self.vars = {}
@@ -852,7 +852,8 @@ class SettingsDialog(tk.Toplevel):
         self.key_entry.grid(row=base, column=1, sticky="ew", padx=(T.px(10), 0))
 
         hint = ("已保存密钥：留空表示不修改。" if self.cfg.key
-                else "还没有密钥。填了才能用在线功能。")
+                else "本机或内网的 ollama、vLLM 通常不用密钥，留空即可；"
+                     "云端 API 必填。")
         if self.cfg.key_broken:
             hint = "原来的密钥解不开了（换过机器或用户），请重新填。"
 
@@ -931,12 +932,14 @@ class SettingsDialog(tk.Toplevel):
         from ..ai import config as aicfg
 
         cfg = self._collect()
-        if not cfg.key:
-            messagebox.showwarning("缺少密钥",
-                                   "密钥是空的，填上才能用在线功能。\n\n"
-                                   "不用在线功能的话直接关掉这个窗口就行，"
-                                   "其它页签完全不受影响。",
-                                   parent=self)
+        if not cfg.key and cfg.needs_key():
+            messagebox.showwarning(
+                "缺少密钥",
+                "这个接口地址在公网上，需要密钥。\n\n"
+                "如果是本机的 ollama / vLLM，地址填 http://localhost:11434 "
+                "这种本机或内网地址，密钥留空就行。\n"
+                "不用在线功能的话直接关掉窗口，其它页签完全不受影响。",
+                parent=self)
             return False
         if not cfg.base_url.startswith(("http://", "https://")):
             messagebox.showwarning("地址不合法",
@@ -978,8 +981,8 @@ class SettingsDialog(tk.Toplevel):
         from ..ai import provider
 
         cfg = self._collect()
-        if not cfg.key:
-            self.status.configure(text="先填密钥再测试")
+        if not cfg.key and cfg.needs_key():
+            self.status.configure(text="这个地址是公网 API，先填密钥再测试")
             return
 
         self._busy = True

@@ -17,10 +17,12 @@ Windows 自带的 ``crypt32.dll`` 提供 ``CryptProtectData``，用 ``ctypes`` �
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import pathlib
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 #: 配置文件名，放在 %APPDATA%\YangSwitchKit\ 下
 APP_DIR = "YangSwitchKit"
@@ -40,6 +42,14 @@ DEFAULT_TIMEOUT = 15
 #: 但流式响应一旦开始，chunk 之间的停顿时长不受 timeout 约束，
 #: 得靠这个看门狗兜底。
 OVERALL_DEADLINE = 45
+
+#: 「测试连接」专用超时。本地 ollama 第一次加载模型要读盘、占显存，
+#: 8B 模型冷启动二三十秒很常见，用默认的 15 秒会误报超时。
+PROBE_TIMEOUT = 90
+
+#: 已经是完整接口地址的结尾。用户把整条 URL 粘进来时不再拼 /chat/completions
+_COMPLETION_SUFFIXES = ("/chat/completions", "/completions", "/chatcompletion",
+                        "/chatcompletion_v2")
 
 #: DPAPI 标志：禁止弹任何系统对话框（我们在后台线程里调用，弹窗会卡住）
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
@@ -154,6 +164,60 @@ def unprotect(cipher: str) -> str:
 
 
 # ==========================================================================
+# 接口地址：用户填进来的东西千奇百怪，这里统一成一条能直接 POST 的 URL
+# ==========================================================================
+
+def is_local_url(url: str) -> bool:
+    """地址是不是指向本机 / 内网。
+
+    自建的 ollama、vLLM、LM Studio、内网网关都不校验 Authorization，
+    要求用户为它们编一个假密钥是没必要的一道坎——真实反馈里「密钥留空」
+    正是 ollama 测试失败的第一大原因。所以按地址判断，而不是按有没有填。
+    """
+    try:
+        host = urlsplit(url or "").hostname or ""
+    except ValueError:
+        return False
+    if host in ("localhost", "0.0.0.0", "::1"):
+        return True
+    if host.endswith((".local", ".lan", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def build_endpoint(base_url: str, path: str = "/chat/completions") -> str:
+    """把用户填的地址补成完整的接口地址。
+
+    三种写法都得认，因为三种都有人在用：
+
+    - ``http://localhost:11434``   只有主机 —— 补 ``/v1``
+    - ``https://api.deepseek.com/v1``  标准 base_url —— 直接拼路径
+    - ``https://api.minimax.chat/v1/text/chatcompletion_v2?GroupId=x``
+      完整接口（从服务商控制台复制来的）—— 原样用，不再拼
+    """
+    base = (base_url or "").strip()
+    if not base:
+        return ""
+
+    bare = base.split("?", 1)[0].rstrip("/").lower()
+    if bare.endswith(_COMPLETION_SUFFIXES):
+        return base
+
+    if "?" in base:
+        # 带查询参数却不是完整接口，拼上去只会更乱，交给服务端报错
+        return base
+
+    base = base.rstrip("/")
+    if urlsplit(base).path in ("", "/"):
+        base += "/v1"
+    return base + path
+
+
+# ==========================================================================
 # 配置对象
 # ==========================================================================
 
@@ -168,8 +232,10 @@ class AIConfig:
     「纯离线」——因为测试连接只看密钥，可用性判断却还要求那个没勾的开关。
     一个状态两个真相，必然对不上。
 
-    现在只有一件事决定能不能用：**密钥填了就是能用，清掉就是停用**。
-    少一个状态，就少一类这种错。
+    现在只有一件事决定能不能用：**地址和模型名填了就是能用**；
+    密钥按地址判断——公网 API 必填，本机 / 内网的 ollama、vLLM 不要。
+    早期把「有没有密钥」当成唯一开关，结果本地模型被一道假门槛挡住，
+    测试连接根本没发出去。
     """
 
     base_url: str = DEFAULT_BASE_URL
@@ -182,13 +248,21 @@ class AIConfig:
     # 上次保存时密钥解不开（换了机器或换了用户），界面据此提示重填
     key_broken: bool = False
 
+    def needs_key(self) -> bool:
+        """这个地址是不是必须有密钥。
+
+        本机 / 内网的 ollama、vLLM 不校验 Authorization；云端 API 一定校验。
+        判断只看地址，不看你填没填——填了空密钥不该把本地模型挡在门外。
+        """
+        return not is_local_url(self.base_url)
+
     def ready(self) -> bool:
-        """能不能发起在线请求。有密钥、有地址、有模型名就算。"""
-        return bool(self.key and self.base_url and self.model)
+        """能不能发起在线请求。地址和模型名必须有；密钥看地址要不要。"""
+        return bool(self.base_url and self.model
+                    and (self.key or not self.needs_key()))
 
     def endpoint(self, path: str = "/chat/completions") -> str:
-        base = (self.base_url or "").rstrip("/")
-        return base + path
+        return build_endpoint(self.base_url, path)
 
     def masked_key(self) -> str:
         """给界面显示用，永远不显示完整密钥。"""

@@ -21,6 +21,8 @@ OpenAI 的 ``/chat/completions`` 事实上已经成了行业接口。DeepSeek、
 """
 from __future__ import annotations
 
+import dataclasses
+import io
 import json
 import re
 import socket
@@ -28,14 +30,14 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import OVERALL_DEADLINE, AIConfig
+from .config import OVERALL_DEADLINE, PROBE_TIMEOUT, AIConfig
 
 #: 有些网关会拦空 UA，带一个正常的
 _USER_AGENT = "YangSwitchKit/2.2 (+https://github.com/Yang-afk825)"
 
 #: 错误码 → 给用户看的一句话。顺序无关，按 code 取。
 _MESSAGES = {
-    "not_configured": "还没配置接口地址和密钥，当前是纯离线模式",
+    "not_configured": "还没配置接口地址或模型名，当前是纯离线模式",
     "network": "连不上服务器，检查网络或接口地址",
     "timeout": "服务器没有在限定时间内响应，可以重试",
     "auth": "密钥无效或已失效，去设置里重新填",
@@ -116,16 +118,22 @@ class Provider:
             # 部分服务端不认 response_format，400 且提到这个字段时去掉重试一次。
             # 这不是「自动重试」——自动重试是指超时/限流后重发，那是替用户烧钱；
             # 这里是一次协议兼容性降级，只发生一次，且只在明确是这个原因时。
+            low = (exc.raw or "").lower()
             if (want_json and exc.code == "bad_request"
-                    and "response_format" in (exc.raw or "").lower()):
+                    and ("response_format" in low or "json_object" in low)):
                 return self._post(messages, False)
             raise
 
     def test(self) -> str:
-        """连通性 + 鉴权测试：只要 1 个 token，几乎不花钱。"""
+        """连通性 + 鉴权测试。返回一句模型输出（可能为空串）。
+
+        判成功的标准是 **HTTP 200 且响应能解析成 JSON**，不是「模型吐字了」。
+        早先这里只要 1 个 token，结果 ollama 和一部分模型在 ``max_tokens=1``
+        时返回的 content 是空的（预算被 role 或换行吃掉），配置全对却报
+        「服务端返回了空响应」——这正是用户反馈的那类假失败。
+        """
         messages = [{"role": "user", "content": "ping"}]
-        text = self._post(messages, False, max_tokens=1)
-        return text or "ok"
+        return self._post(messages, False, max_tokens=8)
 
     # ------------------------------------------------------------------
     # 内部
@@ -144,22 +152,27 @@ class Provider:
             body["response_format"] = {"type": "json_object"}
         return body
 
+    def _request(self, payload: bytes) -> urllib.request.Request:
+        """拼请求。单独拆出来是为了能离线断言「空密钥不发 Authorization」。"""
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
+            # 明确要求不压缩：省掉一层 gzip 解包，也避免个别网关强制压缩
+            "Accept-Encoding": "identity",
+            "Accept": "text/event-stream" if self.cfg.stream else "application/json",
+        }
+        # 本地 ollama 不认密钥，也不该收到一个空的 Bearer 头：
+        # 有的网关（nginx auth_request、one-api 转发）看到空值直接 401/403
+        if self.cfg.key:
+            headers["Authorization"] = f"Bearer {self.cfg.key}"
+
+        return urllib.request.Request(
+            self.cfg.endpoint(), data=payload, method="POST", headers=headers)
+
     def _post(self, messages: list, want_json: bool, max_tokens: int = 1200) -> str:
         payload = json.dumps(self._payload(messages, want_json, max_tokens),
                              ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.cfg.endpoint(),
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.cfg.key}",
-                "User-Agent": _USER_AGENT,
-                # 明确要求不压缩：省掉一层 gzip 解包，也避免个别网关强制压缩
-                "Accept-Encoding": "identity",
-                "Accept": "text/event-stream" if self.cfg.stream else "application/json",
-            },
-        )
+        req = self._request(payload)
 
         deadline = time.monotonic() + OVERALL_DEADLINE
         try:
@@ -188,6 +201,9 @@ class Provider:
     def _read_plain(self, resp) -> str:
         raw = resp.read()
         body = raw.decode("utf-8", "replace")
+        # 个别网关会无视 stream=false 照样回 SSE，按流再解一次
+        if body.lstrip().startswith(("data:", "event:")):
+            return self._read_stream(io.BytesIO(raw), time.monotonic() + OVERALL_DEADLINE)
         try:
             data = json.loads(body)
         except Exception:  # noqa: BLE001
@@ -230,6 +246,9 @@ class Provider:
             except Exception:  # noqa: BLE001
                 continue                    # 单条坏片段不该让整次请求失败
 
+            if isinstance(chunk, dict) and chunk.get("base_resp"):
+                self._raise_vendor_error(chunk, payload)
+
             choices = chunk.get("choices") or []
             if not choices:
                 continue
@@ -257,14 +276,63 @@ class Provider:
             except Exception:  # noqa: BLE001
                 raise AIError("bad_format", "服务端返回的内容无法解析", body[:800]) from None
 
-        raise AIError("bad_format", "服务端返回了空响应", text)
+        raise AIError("bad_format",
+                      f"服务端返回了空响应（{self.cfg.endpoint()}）", text)
 
     def _content_of(self, data: dict, raw: str) -> str:
+        if isinstance(data, dict):
+            self._raise_vendor_error(data, raw)
         try:
             return data["choices"][0]["message"]["content"] or ""
         except Exception:  # noqa: BLE001
-            err = (data.get("error") or {}).get("message") if isinstance(data, dict) else ""
-            raise AIError("bad_format", err or "响应里没有可用的内容", raw[:800]) from None
+            # MiniMax 旧版：{"reply": "…", "choices": [{"messages": [{"content": "…"}]}]}
+            if isinstance(data, dict):
+                if isinstance(data.get("reply"), str):
+                    return data["reply"]
+                try:
+                    return data["choices"][0]["messages"][0]["content"] or ""
+                except Exception:  # noqa: BLE001
+                    pass
+            err = ""
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict):
+                    err = err.get("message") or ""
+                err = str(err or data.get("message") or "")
+            raise AIError(*self._classify_text(err), raw[:800]) from None
+
+    def _raise_vendor_error(self, data: dict, raw: str) -> None:
+        """认几家「HTTP 200 但在 body 里报错」的实现。
+
+        MiniMax 旧版接口就是典型：鉴权失败返回 200，错误码藏在
+        ``base_resp.status_code`` 里。只认 HTTP 状态码的话，密钥填错
+        会被报成「响应里没有可用的内容」，用户根本想不到去查密钥。
+        """
+        resp = data.get("base_resp")
+        if not isinstance(resp, dict):
+            return
+        code = resp.get("status_code")
+        if not isinstance(code, int) or code == 0:
+            return
+
+        msg = str(resp.get("status_msg") or "").strip()
+        kind = {1002: "rate_limit", 1004: "auth", 1008: "rate_limit",
+                1013: "server", 2013: "bad_request"}.get(code, "server")
+        base = _MESSAGES.get(kind, "调用失败")
+        detail = f"错误码 {code}" + (f"：{msg}" if msg else "")
+        raise AIError(kind, f"{base}（{detail}）", raw[:800])
+
+    @staticmethod
+    def _classify_text(detail: str) -> tuple:
+        """按服务端的错误文案判断类别，返回 (code, 提示语)。"""
+        low = (detail or "").lower()
+        if "not found" in low and ("pull" in low or "model" in low):
+            return ("bad_request",
+                    f"这个模型不在这台机器上：{detail}。"
+                    "本地模型要先 ollama pull 一次")
+        if "invalid api key" in low or "unauthorized" in low or "authentication" in low:
+            return ("auth", f"密钥无效或已失效：{detail}")
+        return ("bad_format", detail or "响应里没有可用的内容")
 
     def _http_error(self, exc: urllib.error.HTTPError) -> AIError:
         try:
@@ -273,12 +341,35 @@ class Provider:
             body = ""
 
         detail = ""
+        parsed = None
         try:
             parsed = json.loads(body)
-            detail = ((parsed.get("error") or {}).get("message")
-                      or parsed.get("message") or "")
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                detail = err.get("message") or ""
+            else:
+                detail = err or parsed.get("message") or ""
         except Exception:  # noqa: BLE001
             detail = body[:200].strip()
+
+        # 有些实现连 4xx/5xx 也把错误码放在 base_resp 里，先按它判
+        if isinstance(parsed, dict):
+            try:
+                self._raise_vendor_error(parsed, body)
+            except AIError as exc:
+                return exc
+
+        if exc.code == 404:
+            # ollama 的「模型没下载」也是 404，别一律推给地址写错
+            hint = detail or body[:200]
+            if "model" in hint.lower() and ("not found" in hint.lower()
+                                            or "pull" in hint.lower()):
+                return AIError(*self._classify_text(hint), raw=body[:800])
+            return AIError(
+                "bad_request",
+                f"找不到这个接口（HTTP 404）：{self.cfg.endpoint()}。"
+                "地址多半少写了 /v1，或者把完整接口地址又填了一次",
+                raw=body[:800])
 
         code = {401: "auth", 403: "auth", 429: "rate_limit"}.get(exc.code, "")
         if not code:
@@ -290,9 +381,16 @@ class Provider:
 
 
 def probe(cfg: AIConfig) -> tuple:
-    """设置页的「测试连接」。返回 (成功与否, 一句话)。不抛异常。"""
+    """设置页的「测试连接」。返回 (成功与否, 一句话)。不抛异常。
+
+    测试用的是**自己的一份配置**：强制非流式、放宽超时。
+    流式只影响展示，测它没有意义；而本地 ollama 加载模型的时间
+    远超日常请求的超时设置，不改这一项就必然误报。
+    """
+    trial = dataclasses.replace(cfg, stream=False,
+                                timeout=max(cfg.timeout, PROBE_TIMEOUT))
     try:
-        Provider(cfg).test()
+        Provider(trial).test()
     except AIError as exc:
         return False, exc.user_message()
     except Exception as exc:  # noqa: BLE001

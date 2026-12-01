@@ -226,6 +226,11 @@ def test_parse() -> None:
     check("SSE 拼出完整文本", text == '{"a":3}', text)
     check("SSE 触发增量回调", len(chunks) == 2, str(chunks))
 
+    # 请求写了 stream=false，服务端仍回 SSE——有的网关就这样，不能因此判失败
+    plain = io.BytesIO(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                       b'data: [DONE]\n')
+    check("非流式收到 SSE 也能解析", provider._read_plain(plain) == "ok")
+
     # 模型给的 findings 要洗一遍：越界行号归零、非法级别兜底、空 message 丢掉
     cleaned = advise.clean_findings([
         {"line": 9999, "level": "warn", "message": "越界行号"},
@@ -344,6 +349,98 @@ def test_config_roundtrip() -> None:
 
 
 # ==========================================================================
+# 5.5 接口地址与「测试连接」的假失败
+# ==========================================================================
+# 2026-12-01 用户反馈：ollama / MiniMax 地址和密钥都对，测试连接失败。
+# 根因有五处，全在下面盯住：地址少 /v1、多填一次完整接口、本地模型被
+# 强制要密钥、测试只给 1 个 token 收不到内容、MiniMax 把错误塞进 body。
+# ==========================================================================
+
+def test_endpoint() -> None:
+    import urllib.error
+
+    from scg.ai.config import AIConfig, build_endpoint, is_local_url
+
+    cases = {
+        "http://localhost:11434": "http://localhost:11434/v1/chat/completions",
+        "http://localhost:11434/": "http://localhost:11434/v1/chat/completions",
+        "http://localhost:11434/v1": "http://localhost:11434/v1/chat/completions",
+        "http://localhost:11434/v1/": "http://localhost:11434/v1/chat/completions",
+        "https://api.deepseek.com": "https://api.deepseek.com/v1/chat/completions",
+        "https://api.deepseek.com/v1": "https://api.deepseek.com/v1/chat/completions",
+    }
+    for raw, want in cases.items():
+        got = build_endpoint(raw)
+        check(f"地址规范化 {raw}", got == want, f"{got} != {want}")
+
+    # 用户把完整接口地址粘进来，不许再拼一次
+    full = "http://127.0.0.1:11434/v1/chat/completions"
+    check("完整接口地址不重复拼接", build_endpoint(full) == full, build_endpoint(full))
+    legacy = "https://api.minimax.chat/v1/text/chatcompletion_v2?GroupId=123"
+    check("旧版 MiniMax 完整地址原样保留", build_endpoint(legacy) == legacy,
+          build_endpoint(legacy))
+
+    # 本机 / 内网不要求密钥；公网要求
+    for url in ("http://localhost:11434", "http://127.0.0.1:8000/v1",
+                "http://192.168.1.9:11434", "http://10.0.0.5:11434"):
+        check(f"识别内网 {url}", is_local_url(url))
+    for url in ("https://api.deepseek.com/v1", "https://8.8.8.8/v1"):
+        check(f"识别公网 {url}", not is_local_url(url))
+
+    local = AIConfig(base_url="http://127.0.0.1:11434", model="llama3.1")
+    check("本地模型无密钥也 ready", local.ready())
+    check("公网接口无密钥不 ready",
+          not AIConfig(base_url="https://api.deepseek.com/v1",
+                       model="deepseek-chat").ready())
+
+    # 空密钥不许发 Authorization，否则部分网关直接 401
+    req = Provider(local)._request(b"{}")
+    check("空密钥不带 Authorization", "Authorization" not in req.headers,
+          str(req.headers))
+    signed = Provider(AIConfig(base_url="https://api.deepseek.com/v1",
+                               model="deepseek-chat", key="sk-x"))
+    check("有密钥带 Bearer", signed._request(b"{}").headers.get("Authorization")
+          == "Bearer sk-x", str(signed._request(b"{}").headers))
+
+    # 404 要指向 /v1，而不是甩一句「模型名写错了」
+    cfg = AIConfig(base_url="http://127.0.0.1:11434", model="llama3.1")
+    not_found = urllib.error.HTTPError(
+        cfg.endpoint(), 404, "Not Found", {},
+        io.BytesIO(b'{"error":"404 page not found"}'))
+    msg = Provider(cfg)._http_error(not_found).user_message()
+    check("404 提示 /v1", "/v1" in msg, msg)
+
+    # ollama 模型没下载也是 404，不能推给「地址写错」
+    missing = urllib.error.HTTPError(
+        cfg.endpoint(), 404, "Not Found", {},
+        io.BytesIO(b'{"error":"model \\"qwen9\\" not found, try pulling it first"}'))
+    msg = Provider(cfg)._http_error(missing).user_message()
+    check("404 但模型未下载时给 pull 提示",
+          "pull" in msg and "/v1" not in msg, msg)
+
+    # MiniMax：HTTP 200，错误藏在 base_resp
+    body = '{"base_resp": {"status_code": 1004, "status_msg": "invalid api key"}}'
+    try:
+        Provider(cfg)._content_of(json.loads(body), body)
+    except AIError as exc:
+        check("MiniMax 1004 判成鉴权失败", exc.code == "auth", exc.code)
+        check("MiniMax 错误带原文", "invalid api key" in exc.user_message(),
+              exc.user_message())
+    else:
+        check("MiniMax 1004 判成鉴权失败", False, "没有抛异常")
+
+    # ollama 模型没拉取：要说清楚怎么补，而不是「服务端拒绝」
+    try:
+        Provider(cfg)._content_of(
+            {"error": 'model "qwen9" not found, try pulling it first'}, "{}")
+    except AIError as exc:
+        check("模型未下载给出 pull 提示", "pull" in exc.user_message(),
+              exc.user_message())
+    else:
+        check("模型未下载给出 pull 提示", False, "没有抛异常")
+
+
+# ==========================================================================
 # 6. 红线：数据通路上不许出现配置命令
 # ==========================================================================
 #: 这些文件是「模型输出 → 用户」的数据通路，里面不能有命令关键字。
@@ -384,6 +481,7 @@ def main() -> int:
     test_parse()
     test_schema()
     test_config_roundtrip()
+    test_endpoint()
     test_redline()
 
     print(f"通过 {len(PASS)} 项")
