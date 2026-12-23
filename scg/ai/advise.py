@@ -57,12 +57,15 @@ _SYSTEM = """你是一名网络设备配置审核专家，熟悉 H3C Comware、�
 _LEVELS = {"high", "mid", "low"}
 
 
-def review(text: str, vendor_key: str, known: list, cfg, on_chunk=None) -> dict:
+def review(text: str, vendor_key: str, known: list, cfg, on_chunk=None,
+           should_cancel=None) -> dict:
     """跑一次在线语义补充。不抛异常，失败写进 ``error``。
 
-    返回 ``{"findings": [...], "note": str, "error": str, "redacted": int}``。
+    返回 ``{"findings": [...], "note": str, "error": str, "redacted": int,
+    "usage": dict, "raw": str}``。``usage``/``raw`` 在服务端/模型给出时才有。
     """
-    result = {"findings": [], "note": "", "error": "", "redacted": 0}
+    result = {"findings": [], "note": "", "error": "", "redacted": 0,
+              "usage": {}, "raw": ""}
 
     source = text or ""
     if not source.strip():
@@ -74,19 +77,28 @@ def review(text: str, vendor_key: str, known: list, cfg, on_chunk=None) -> dict:
         payload, count = redactor.redact(payload)
         result["redacted"] = count
 
+    provider = None
     try:
-        provider = Provider(cfg, on_chunk=on_chunk)
+        provider = Provider(cfg, on_chunk=on_chunk, should_cancel=should_cancel)
         reply = provider.chat([
             {"role": "system", "content": _SYSTEM},
             {"role": "user", "content": _build_prompt(vendor_key, payload, known)},
         ], want_json=True)
     except AIError as exc:
         result["error"] = exc.user_message()
+        if exc.raw:
+            result["raw"] = exc.raw
+        if provider is not None:
+            result["usage"] = dict(provider.usage_total)
         return result
     except Exception as exc:  # noqa: BLE001
         result["error"] = f"在线分析失败：{exc}"
+        if provider is not None:
+            result["usage"] = dict(provider.usage_total)
         return result
 
+    result["usage"] = dict(provider.usage_total)
+    result["raw"] = reply
     try:
         data = extract_json(reply)
     except AIError:

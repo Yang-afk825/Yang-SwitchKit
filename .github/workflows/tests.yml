@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12（Windows 官方版自带 Tkinter）
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 跑全部自检（离线用例 + 界面冒烟）
+        run: python tools/run_all.py --ui
+        shell: pwsh
+
+      - name: 打包并校验产物
+        run: |
+          python -m pip install pyinstaller -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com
+          python build.py
+          python tools/verify_exe.py
+        shell: pwsh

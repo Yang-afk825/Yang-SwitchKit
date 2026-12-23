@@ -13,20 +13,34 @@ from ..model import Block, GenResult
 # 结果构建
 # --------------------------------------------------------------------------
 
+#: 块标题 → 详解概念标题。只收「整块命令只讲一件事」的块：
+#: 生成时就能标注，详解与覆盖率统计优先按它取，正则只做兜底。
+TITLE_DOCS = {
+    "设备信息与资源": "巡检：设备信息与资源",
+    "接口与流量": "巡检：接口与流量",
+    "二层转发表": "巡检：二层转发表",
+    "三层与地址": "巡检：三层与地址",
+    "安全与接入": "巡检：安全与接入",
+    "硬件与光模块": "巡检：硬件与光模块",
+    "日志与告警": "巡检：日志与告警",
+}
+
+
 class Builder:
     """按区块累积命令，最后产出 GenResult。"""
 
     def __init__(self, vendor_name: str, scenario_name: str):
         self.result = GenResult(vendor_name=vendor_name, scenario_name=scenario_name)
 
-    def block(self, title: str, lines, comment: str = "") -> "Builder":
+    def block(self, title: str, lines, comment: str = "", doc: str = "") -> "Builder":
         lines = [ln for ln in (lines or []) if ln is not None]
         if lines:
-            self.result.blocks.append(Block(title, list(lines), comment))
+            concept = doc or TITLE_DOCS.get(title, "")
+            self.result.blocks.append(Block(title, list(lines), comment, concept))
         return self
 
-    def raw(self, lines, comment: str = "") -> "Builder":
-        return self.block("", lines, comment)
+    def raw(self, lines, comment: str = "", doc: str = "") -> "Builder":
+        return self.block("", lines, comment, doc)
 
     def note(self, text: str) -> "Builder":
         self.result.notes.append(text)
@@ -38,6 +52,52 @@ class Builder:
 
     def done(self) -> GenResult:
         return self.result
+
+
+# --------------------------------------------------------------------------
+# 厂商共用的生成骨架
+# --------------------------------------------------------------------------
+
+def if_blocks(port_list, body, indent: str = " ", exit_cmd: str = " quit",
+              range_expr=None) -> list[str]:
+    """生成接口配置块；端口连续时合并成 interface range。
+
+    四家厂商的差别只有两处：range 的写法（``1/0/1 to 1/0/8`` /
+    ``1/0/1 - 8`` / ``1/0/1-8``）和退出视图的命令（``quit`` / ``exit``）。
+    这两处由各厂商模块传进来，其余结构四家完全一致。
+    """
+    if not port_list:
+        return []
+    fmt = range_expr or (lambda first, last: f"{first} to {last}")
+    ok, first, last = ports.sequential(port_list)
+    if ok:
+        lines = [f"interface range {fmt(first, last)}"]
+        lines += [indent + ln for ln in body]
+        lines.append(exit_cmd)
+        return lines
+    out: list[str] = []
+    for name in port_list:
+        out.append(f"interface {name}")
+        out += [indent + ln for ln in body]
+        out.append(exit_cmd)
+    return out
+
+
+def make_generate(handlers: dict, vendor):
+    """把「场景 key → 生成函数」表包装成厂商模块统一的 ``generate()``。
+
+    四个厂商原来各写一遍的「查 handler → 调函数 → 追加场景提示」逻辑收在这里，
+    补场景时不用再记得四份都改。
+    """
+    def generate(scenario_key: str, params: dict, scenario) -> GenResult:
+        fn = handlers.get(scenario_key)
+        if fn is None:
+            raise ValueError(f"{vendor.name} 暂不支持场景：{scenario.name}")
+        result = fn(params, scenario)
+        result.notes.extend(scenario.notes)
+        return result
+
+    return generate
 
 
 # --------------------------------------------------------------------------

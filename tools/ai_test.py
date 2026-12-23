@@ -441,6 +441,87 @@ def test_endpoint() -> None:
 
 
 # ==========================================================================
+# ==========================================================================
+# 4.5 网络层护栏：地址安全、用量、取消
+# ==========================================================================
+
+def test_network_guard() -> None:
+    from scg.ai.config import AIConfig, check_base_url, url_host
+
+    # https 公网地址一律放行
+    check("https 地址合法", check_base_url("https://api.deepseek.com/v1") == "")
+    # 本机回环：不带密钥 / 带密钥都允许 http
+    for ok in ("http://localhost:11434", "http://127.0.0.1:8000/v1",
+               "http://[::1]:11434/v1"):
+        check(f"本机 http 放行 {ok}", check_base_url(ok) == "", check_base_url(ok))
+        check(f"本机 http 带密钥放行 {ok}",
+              check_base_url(ok, "sk-test") == "", check_base_url(ok, "sk-test"))
+    # 内网模型：无密钥可以用 http；带密钥必须走 https
+    check("内网 ollama 无密钥放行 http",
+          check_base_url("http://192.168.1.9:11434") == "",
+          check_base_url("http://192.168.1.9:11434"))
+    check("内网地址带密钥拒绝 http",
+          bool(check_base_url("http://192.168.1.9:11434", "sk-test")))
+    # 公网 http 一律拒绝，无论有没有密钥
+    for bad in ("http://api.deepseek.com/v1", "http://8.8.8.8/v1"):
+        check(f"公网 http 被拒 {bad}", bool(check_base_url(bad)),
+              check_base_url(bad))
+        check(f"公网 http 带密钥被拒 {bad}", bool(check_base_url(bad, "sk-x")))
+    for bad in ("ftp://example.com/v1", "api.deepseek.com/v1", ""):
+        check(f"非法地址被拒 {bad or '空串'}", bool(check_base_url(bad)),
+              check_base_url(bad))
+    check("host 提取", url_host("https://api.deepseek.com/v1") == "api.deepseek.com")
+
+    # 设置弹窗会拦，但配置文件可能被手改——Provider 传输层还要再挡一次
+    cfg = AIConfig(base_url="http://api.deepseek.com/v1", model="m", key="sk-x")
+    try:
+        Provider(cfg).chat([{"role": "user", "content": "hi"}])
+    except AIError as exc:
+        check("Provider 拒绝公网 http", exc.code == "insecure_url", exc.code)
+    else:
+        check("Provider 拒绝公网 http", False, "没有抛异常")
+
+    # 流式：usage 帧（choices 为空、出现在结束帧之后）也要记进用量
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"{\\"a\\":3}"}}]}\n',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n',
+        b'data: [DONE]\n',
+    ]
+    provider = Provider.__new__(Provider)
+    provider.cfg = None
+    provider.on_chunk = None
+    provider.should_cancel = None
+    provider.last_usage = {}
+    provider.usage_total = {}
+    text = provider._read_stream(io.BytesIO(b"".join(lines)), float("inf"))
+    check("结束帧后仍能读到 usage", text == '{"a":3}', text)
+    check("usage 计入累计", provider.usage_total.get("total_tokens") == 15,
+          str(provider.usage_total))
+
+    # 取消：should_cancel 返回 True 时立刻抛 cancelled
+    provider2 = Provider.__new__(Provider)
+    provider2.cfg = None
+    provider2.on_chunk = None
+    provider2.usage_total = {}
+    provider2.should_cancel = lambda: True
+    try:
+        provider2._read_stream(io.BytesIO(b"".join(lines)), float("inf"))
+    except AIError as exc:
+        check("取消立即中断", exc.code == "cancelled", exc.code)
+    else:
+        check("取消立即中断", False, "没有抛异常")
+
+    # usage 文案格式化
+    from scg.ui.ai_page import usage_text
+    check("usage 文案含 token 数",
+          "15" in usage_text({"total_tokens": 15, "prompt_tokens": 10,
+                              "completion_tokens": 5}),
+          usage_text({"total_tokens": 15}))
+    check("无 usage 返回空串", usage_text({}) == "")
+
+
+# ==========================================================================
 # 6. 红线：数据通路上不许出现配置命令
 # ==========================================================================
 #: 这些文件是「模型输出 → 用户」的数据通路，里面不能有命令关键字。
@@ -482,6 +563,7 @@ def main() -> int:
     test_schema()
     test_config_roundtrip()
     test_endpoint()
+    test_network_guard()
     test_redline()
 
     print(f"通过 {len(PASS)} 项")

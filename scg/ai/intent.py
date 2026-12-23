@@ -75,6 +75,7 @@ class IntentResult:
     raw: str = ""
     error: str = ""        # 失败原因，界面直接显示
     dropped: list = field(default_factory=list)   # 被丢弃的非法值，界面要提示
+    usage: dict = field(default_factory=dict)     # 本次调用累计 token 用量（服务端返回时才有）
 
     @property
     def ok(self) -> bool:
@@ -89,30 +90,37 @@ class IntentResult:
 
 
 def resolve(text: str, vendor_key: str, cfg, current: dict | None = None,
-            on_chunk=None) -> IntentResult:
-    """把一句话解析成场景和参数。不抛异常，失败写进 ``error``。"""
+            on_chunk=None, should_cancel=None) -> IntentResult:
+    """把一句话解析成场景和参数。不抛异常，失败写进 ``error``。
+
+    ``should_cancel`` 返回 True 时在请求前和每个流片段之间中断，结果里的
+    ``error`` 会是「已取消本次请求」。``on_chunk`` 在后台线程里被调用。
+    """
     text = (text or "").strip()
     if not text:
         return IntentResult(error="先说一句要做什么")
 
-    provider = Provider(cfg, on_chunk=None)
+    provider = Provider(cfg, on_chunk=None, should_cancel=should_cancel)
 
     try:
         routed = _route(provider, text)
     except AIError as exc:
-        return IntentResult(error=exc.user_message())
+        return IntentResult(error=exc.user_message(), raw=exc.raw or "",
+                            usage=dict(provider.usage_total))
 
     scenario_key = routed.get("scenario") or ""
     if not scenario_key:
         return IntentResult(
             error="没听懂要做什么。可以说得具体一点，比如「给 VLAN 10 划 8 个 access 口」",
             raw=routed.get("_raw", ""),
+            usage=dict(provider.usage_total),
         )
 
     try:
         scenario = registry.get(scenario_key)
     except Exception:  # noqa: BLE001
-        return IntentResult(error=f"模型给了一个不存在的场景：{scenario_key}")
+        return IntentResult(error=f"模型给了一个不存在的场景：{scenario_key}",
+                            usage=dict(provider.usage_total))
 
     result = IntentResult(
         scenario=scenario_key,
@@ -125,6 +133,8 @@ def resolve(text: str, vendor_key: str, cfg, current: dict | None = None,
         detail = _extract(provider, text, scenario, vendor_key, current)
     except AIError as exc:
         result.error = exc.user_message()
+        result.raw = exc.raw or ""
+        result.usage = dict(provider.usage_total)
         return result
 
     clean, dropped = _clean_params(scenario, detail.get("params"))
@@ -134,6 +144,7 @@ def resolve(text: str, vendor_key: str, cfg, current: dict | None = None,
     result.question = str(detail.get("question") or "").strip()
     result.note = str(detail.get("note") or "").strip()
     result.raw = detail.get("_raw", "")
+    result.usage = dict(provider.usage_total)
 
     # 模型说缺，但实际上给了值 —— 以实际值为准
     result.missing = [k for k in result.missing if not result.params.get(k)]

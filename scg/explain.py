@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 H = "h3c"
@@ -2314,9 +2315,12 @@ CATALOG: tuple[Doc, ...] = (
 # ==========================================================================
 
 _COMPILED: dict = {}
+_BY_TITLE: dict = {}
 
 
 def _compile() -> None:
+    global _BY_TITLE
+    _BY_TITLE = {doc.title: doc for doc in CATALOG}
     for doc in CATALOG:
         for vk in doc.forms:
             for form in doc.forms_of(vk):
@@ -2338,8 +2342,23 @@ def docs_for(vendor_key: str) -> tuple:
     return tuple(d for d in CATALOG if vendor_key in d.forms)
 
 
-def match(vendor_key: str, line: str):
-    """把一行命令匹配到概念，匹配不到返回 None。"""
+def doc_by_title(title: str):
+    """按概念标题取详解条目；找不到返回 None。"""
+    return _BY_TITLE.get((title or "").strip())
+
+
+@lru_cache(maxsize=4096)
+def match(vendor_key: str, line: str, doc_key: str = ""):
+    """把一行命令匹配到概念，匹配不到返回 None。
+
+    ``doc_key`` 是生成时标注的概念标题（见 ``model.Block.doc``）：给了且该
+    厂商确实有这个概念的写法时直接返回，不再跑正则；没标注或不是该厂商的
+    概念时退回正则匹配。结果缓存，同一条命令反复渲染不重复扫模式表。
+    """
+    if doc_key:
+        doc = _BY_TITLE.get(doc_key)
+        if doc is not None and vendor_key in doc.forms:
+            return doc
     text = (line or "").strip()
     if not text:
         return None
@@ -2407,8 +2426,9 @@ def render_explanation(vendor_key: str, result) -> list:
 
     seen: list = []
     for block in result.blocks:
+        hint = getattr(block, "doc", "")
         for line in block.lines:
-            doc = match(vendor_key, line)
+            doc = match(vendor_key, line, hint)
             if doc is not None and doc not in seen:
                 seen.append(doc)
 
@@ -2465,11 +2485,12 @@ def coverage(vendor_key: str, result) -> tuple:
     hit = 0
     miss: list = []
     for block in result.blocks:
+        hint = getattr(block, "doc", "")
         for line in block.lines:
             if not line.strip():
                 continue
             total += 1
-            if match(vendor_key, line) is not None:
+            if match(vendor_key, line, hint) is not None:
                 hit += 1
             else:
                 miss.append(line)

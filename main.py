@@ -17,6 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from scg import errorlog  # noqa: E402
 from scg.ui import window  # noqa: E402
 
 
@@ -35,6 +36,8 @@ def _pick_path(argv) -> str:
 
 
 def main() -> None:
+    # 先把主线程 / 后台线程的未捕获异常落盘，再创建窗口（窗口回调的钩子在 App 里挂）
+    errorlog.install()
     window.run(_pick_path(sys.argv[1:]))
 
 

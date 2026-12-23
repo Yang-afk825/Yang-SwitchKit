@@ -62,11 +62,16 @@ class Vendor:
 
 @dataclass
 class Block:
-    """输出中被分隔符隔开的一段命令。"""
+    """输出中被分隔符隔开的一段命令。
+
+    ``doc`` 是生成时标注的详解概念标题（可空）。生成函数知道自己这一段
+    讲的是哪个概念，标注后详解页与覆盖率统计直接按它取，不再只靠正则反推。
+    """
 
     title: str
     lines: Sequence[str] = ()
     comment: str = ""
+    doc: str = ""
 
 
 @dataclass

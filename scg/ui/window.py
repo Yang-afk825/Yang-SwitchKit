@@ -18,12 +18,15 @@ import pathlib
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .. import (__version__, audit, blueprint, changekit, compose, convert,
-                diagnose, diffcfg, explain, project, registry, rollback, verify)
-from ..model import GenResult, Kind
+from .. import (__version__, audit, blueprint, changekit, convert,
+                diagnose, diffcfg, errorlog, explain, project, registry,
+                rollback, verify)
+from ..model import Kind
+from ..session import Session, is_default_params
 from ..vendors import VENDORS, generate, supports
 from . import ai_page
 from . import dpi
@@ -54,6 +57,8 @@ SCRIPT_MODES = (
 )
 MODE_TITLES = {mode: title for mode, _label, title in SCRIPT_MODES}
 
+GROUP_ALL = "全部分组"
+
 DOC_DETAIL = "本次生成的命令详解"
 DOC_MANUAL = "该厂商命令手册"
 DOC_COMPARE = "四厂商命令对照"
@@ -72,6 +77,7 @@ class App(tk.Tk):
     def __init__(self) -> None:
         dpi.enable_awareness()
         super().__init__()
+        errorlog.install(self)      # Tk 回调里的异常也要落盘（窗口版 exe 没有控制台）
 
         self.scale = dpi.scale_for(self)
         self.dark = False          # 默认浅色
@@ -89,11 +95,22 @@ class App(tk.Tk):
         self.dirty = False          # 有没有未保存的改动
         self._silent = False        # 回填 / 加载方案期间，不要让 trace 标脏
 
+        # ---- 会话状态（参数 / 生成结果 / 顺序 / 转换说明） ------------
+        # 规则都在 scg/session.py 里，这里只持有它；下面用 property 转发
+        # vendor_key / store / results / errors / order / convert_note。
+        self.session = Session()
+
         # ---- 跨主题重建需要保留的状态 --------------------------------
-        self.vendor_key: str = VENDORS[0].key
         self.vendor_var = tk.StringVar(value=self.vendor_key)
         self.show_comment = tk.BooleanVar(value=True)
         self.doc_mode = tk.StringVar(value=DOC_DETAIL)
+        # 参数区搜索 / 分组筛选 / 跳转目标（重建后保持原样）
+        self.search_var = tk.StringVar(value="")
+        self.group_var = tk.StringVar(value=GROUP_ALL)
+        self.nav_var = tk.StringVar(value="")
+        self._nav_keys: list = []
+        # 只挂一次监听：每次重建控件都重挂会叠加回调
+        self.search_var.trace_add("write", lambda *_: self._apply_filter())
         self.script_mode: str = MODE_CONFIG
         self._last_rollback = None     # 回滚脚本的上一次推导结果，供状态栏统计
         self._last_blueprint = None    # 整机开局的上一次编排结果
@@ -102,11 +119,6 @@ class App(tk.Tk):
         self.audit_source: str = ""    # 体检页粘贴的原文
         self.diff_a_source: str = ""   # 对比页 A 侧原文
         self.diff_b_source: str = ""   # 对比页 B 侧原文
-
-        self.store: dict = {}          # (厂商, 场景) -> {参数: 值}
-        self.results: dict = {}        # 场景 key -> GenResult（当前厂商）
-        self.errors: dict = {}         # 场景 key -> 出错信息
-        self.order: list = []          # 已经生成过的场景，按生成顺序
 
         # ---- 每次重建都要刷新的控件索引 ------------------------------
         self.widgets: dict = {}        # 场景 key -> {参数 key: (类型, 控件)}
@@ -122,15 +134,18 @@ class App(tk.Tk):
         self._ai_result = None         # 在线语义补充的结果，见 ai/advise.py
         self._audit_queue: queue.Queue = queue.Queue()
         self._audit_busy = False
-
-        # 上一次「一键转换」的说明，贴在脚本区最前面；手工切厂商时清空
-        self.convert_note: list = []   # [str]，见 convert.heading_lines()
+        self._audit_cancel = threading.Event()
+        self._audit_stream_lock = threading.Lock()
+        self._audit_stream_parts: list = []
+        self._audit_start_time = 0.0
 
         # 从「AI 助手 → 从现网导入」读到的现状，导变更包时写进「变更前状态」
         self._imported_snap = None
 
         self._status_timer = None
         self._sash_timer = None
+        self._pending_sash = None
+        self._pending_ai_sash = None
 
         self.columnconfigure(0, weight=1)
         self._build_all()
@@ -140,6 +155,42 @@ class App(tk.Tk):
         # 把方案文件拖进窗口就能打开。挂不上也不影响用，按钮和命令行都还在
         self.drop = dnd.FileDrop(self, self._on_files_dropped)
         self.drop.enable()
+
+    # ------------------------------------------------------------------
+    # 会话属性转发：界面代码继续用 self.results / self.order 这些名字
+    # ------------------------------------------------------------------
+
+    @property
+    def vendor_key(self):
+        return self.session.vendor_key
+
+    @vendor_key.setter
+    def vendor_key(self, value):
+        self.session.vendor_key = value
+
+    @property
+    def store(self):
+        return self.session.store
+
+    @property
+    def results(self):
+        return self.session.results
+
+    @property
+    def errors(self):
+        return self.session.errors
+
+    @property
+    def order(self):
+        return self.session.order
+
+    @property
+    def convert_note(self):
+        return self.session.convert_note
+
+    @convert_note.setter
+    def convert_note(self, value):
+        self.session.convert_note = value
 
     # ==================================================================
     # 骨架
@@ -159,6 +210,12 @@ class App(tk.Tk):
         self.gen_buttons.clear()
         self.card_frames.clear()
         self.ai_page = None
+        self.scene_meta = None
+        self.nav_box = None
+        self.cards_frame = None
+        self._nav_keys = []
+        self._card_order = []
+        self._filter_empty = None
 
         self.rowconfigure(2, weight=1)
         self._build_banner()
@@ -168,7 +225,11 @@ class App(tk.Tk):
 
         self._restore_ai(snapshot)
         self._restore_fields()
+        for scenario in registry.SCENARIOS:
+            self._update_card_state(scenario.key)   # 卡片状态在重建后也要回来
         self._sync_gen_buttons()
+        self._apply_filter()
+        self._refresh_nav()
         self._bind_dirty_tracking()
         self._bind_shortcuts()
         self._refresh_output()
@@ -232,7 +293,8 @@ class App(tk.Tk):
         self._build_diff_page(self.page_diff)
         self._build_diag_page(self.page_diag)
         self._build_text_page(self.page_verify, verify.render_note())
-        self._build_text_page(self.page_help, self._help_lines())
+        self._build_text_page(self.page_help, self._help_lines(),
+                              action=self._build_help_tools)
 
     # ------------------------------------------------------------------
     # AI 页在切主题重建时的状态保存
@@ -243,32 +305,116 @@ class App(tk.Tk):
         if page is None:
             return None
         try:
-            return {
-                "intent": page.intent_input.get("1.0", "end").rstrip("\n"),
-                "local": page._local_text,
-                "peer": page._peer_text,
-                "peer_label": page._peer_label,
-                "ctx": page._pair_ctx,
-            }
+            return page.snapshot_state()
         except tk.TclError:
             return None
 
     def _restore_ai(self, snapshot) -> None:
         if not snapshot or self.ai_page is None:
             return
-        page = self.ai_page
         try:
-            page.intent_input.delete("1.0", "end")
-            page.intent_input.insert("1.0", snapshot.get("intent", ""))
-
-            page._local_text = snapshot.get("local", "")
-            page._peer_text = snapshot.get("peer", "")
-            page._peer_label = snapshot.get("peer_label", "")
-            page._pair_ctx = snapshot.get("ctx")
-            page._render_commands()
-            page._refresh_peer_btn()
+            self.ai_page.restore_state(snapshot)
         except tk.TclError:
             pass
+
+    # ------------------------------------------------------------------
+    # 参数区：搜索 / 分组筛选 / 跳到场景 / 状态汇总
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _scenario_matches(scenario, query: str, group: str) -> bool:
+        if group != GROUP_ALL and scenario.group != group:
+            return False
+        text = (query or "").strip().lower()
+        if not text:
+            return True
+        hay = " ".join([scenario.name, scenario.summary, scenario.group,
+                        scenario.key] + [p.label for p in scenario.params]).lower()
+        return text in hay
+
+    def _apply_filter(self) -> None:
+        """按搜索词与分组显示 / 隐藏卡片；重建界面后也走这里。"""
+        cards_frame = getattr(self, "cards_frame", None)
+        if cards_frame is None:
+            return
+        query = self.search_var.get()
+        group = self.group_var.get()
+        for _key, frame in self._card_order:
+            frame.pack_forget()
+
+        visible = 0
+        for key, frame in self._card_order:
+            if self._scenario_matches(registry.get(key), query, group):
+                frame.pack(fill="x", padx=T.px(8), pady=(0, T.px(10)))
+                visible += 1
+
+        if self._filter_empty is not None:
+            self._filter_empty.pack_forget()
+        if visible == 0:
+            if self._filter_empty is None:
+                self._filter_empty = ttk.Label(
+                    cards_frame, style="Faint.TLabel",
+                    text="没有匹配的场景：换个关键词，或把分组切回「全部分组」。")
+            self._filter_empty.pack(anchor="w", padx=T.px(16), pady=T.px(14))
+        try:
+            self.form.update_idletasks()
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _refresh_scene_meta(self) -> None:
+        label = getattr(self, "scene_meta", None)
+        if label is None:
+            return
+        total = len(registry.SCENARIOS)
+        text = f"已生成 {len(self._active_keys())}/{total}"
+        if self.errors:
+            text += f" · 有误 {len(self.errors)}"
+        label.configure(text=text)
+
+    def _refresh_nav(self) -> None:
+        """刷新「跳到场景」下拉：序号 + 名称 + 生成状态符号。"""
+        box = getattr(self, "nav_box", None)
+        if box is None:
+            return
+        values: list = []
+        keys: list = []
+        for index, scenario in enumerate(registry.SCENARIOS, 1):
+            if scenario.key in self.errors:
+                mark = "✗"
+            elif scenario.key in self.results:
+                mark = "✓"
+            else:
+                mark = "·"
+            values.append(f"{mark} {index:02d} {scenario.name}")
+            keys.append(scenario.key)
+        self._nav_keys = keys
+        box.configure(values=values)
+        if self.nav_var.get() and self.nav_var.get() not in values:
+            self.nav_var.set("")
+
+    def _on_nav_selected(self, _event=None) -> None:
+        box = getattr(self, "nav_box", None)
+        if box is None:
+            return
+        try:
+            index = box.current()
+        except tk.TclError:
+            index = -1
+        key = self._nav_keys[index] if 0 <= index < len(self._nav_keys) else ""
+        self.nav_var.set("")
+        if not key:
+            return
+        scenario = registry.get(key)
+        if not self._scenario_matches(scenario, self.search_var.get(),
+                                      self.group_var.get()):
+            # 被当前筛选藏起来了：先清筛选再定位，否则滚过去是空白
+            self.search_var.set("")
+            self.group_var.set(GROUP_ALL)
+            self._apply_filter()
+        self._scroll_to_card(key)
+        self._flash_card(key)
+        self._flash(f"已定位到【{scenario.name}】")
 
     # ------------------------------------------------------------------
     # AI 回填之后的两下反馈：滚过去 + 闪一下
@@ -279,11 +425,20 @@ class App(tk.Tk):
         frame = self.card_frames.get(scenario_key)
         if frame is None:
             return
-        self.canvas.update_idletasks()
+        try:
+            self.canvas.update_idletasks()
+        except tk.TclError:
+            return
         total = self.form.winfo_height()
         if total <= 0:
             return
-        self.canvas.yview_moveto(max(0.0, min(1.0, frame.winfo_y() / total)))
+        # 卡片嵌在 cards_frame 里，坐标要逐层累加到 form 才和滚动区对齐
+        y = frame.winfo_y()
+        parent = frame.master
+        while parent is not None and parent is not self.form:
+            y += parent.winfo_y()
+            parent = parent.master
+        self.canvas.yview_moveto(max(0.0, min(1.0, y / total)))
 
     def _flash_card(self, scenario_key: str) -> None:
         """卡片外框闪两下，告诉用户「改的是这一块」。"""
@@ -330,10 +485,13 @@ class App(tk.Tk):
         self._sash_timer = None
         try:
             width = self.paned.winfo_width()
-            if width > T.px(600):
+            if self._pending_sash is not None:
+                self.paned.sashpos(0, int(self._pending_sash))
+                self._pending_sash = None
+            elif width > T.px(600):
                 self.paned.sashpos(0, min(T.px(470), width - T.px(520)))
         except tk.TclError:
-            pass
+            self._pending_sash = None
 
     def _build_script_pane(self, parent) -> None:
         pane = tk.Frame(parent, background=T.PANEL)
@@ -428,7 +586,7 @@ class App(tk.Tk):
         pane = tk.Frame(parent, background=T.BG)
         parent.add(pane, weight=1)
         pane.columnconfigure(0, weight=1)
-        pane.rowconfigure(2, weight=1)
+        pane.rowconfigure(3, weight=1)
 
         # ---- 固定的厂商选择条（不跟着参数区滚动） --------------------
         strip = tk.Frame(pane, background=T.PANEL, padx=T.px(14), pady=T.px(10))
@@ -464,9 +622,42 @@ class App(tk.Tk):
         self.strip_hint.configure(
             text=f"{self._vendor().platform}　|　{self._vendor().port_hint}")
 
+        # ---- 搜索 / 分组筛选 / 跳到场景 / 状态汇总 --------------------
+        # 29 张卡片一页到底，翻找全靠滚；搜索按名称、摘要、参数名过滤，
+        # 分组按二层 / 三层 / 安全等切，跳转下拉带生成状态符号。
+        bar = tk.Frame(pane, background=T.BG)
+        bar.grid(row=2, column=0, sticky="ew", padx=T.px(12), pady=(0, T.px(6)))
+
+        ttk.Label(bar, text="搜索", style="Dim.TLabel").pack(side="left")
+        self.search_entry = ttk.Entry(bar, textvariable=self.search_var,
+                                      width=16, font=T.FONT_UI_SM)
+        self.search_entry.pack(side="left", padx=(T.px(4), T.px(10)))
+
+        ttk.Label(bar, text="分组", style="Dim.TLabel").pack(side="left")
+        groups = [GROUP_ALL] + list(dict.fromkeys(
+            scenario.group for scenario in registry.SCENARIOS))
+        if self.group_var.get() not in groups:
+            self.group_var.set(GROUP_ALL)
+        self.group_box = ttk.Combobox(bar, textvariable=self.group_var,
+                                      values=groups, state="readonly",
+                                      width=8, font=T.FONT_UI_SM)
+        self.group_box.pack(side="left", padx=(T.px(4), T.px(10)))
+        self.group_box.bind("<<ComboboxSelected>>",
+                            lambda _e: self._apply_filter())
+
+        ttk.Label(bar, text="跳到", style="Dim.TLabel").pack(side="left")
+        self.nav_box = ttk.Combobox(bar, textvariable=self.nav_var,
+                                    state="readonly", width=24,
+                                    font=T.FONT_UI_SM)
+        self.nav_box.pack(side="left", padx=(T.px(4), 0))
+        self.nav_box.bind("<<ComboboxSelected>>", self._on_nav_selected)
+
+        self.scene_meta = ttk.Label(bar, text="", style="Faint.TLabel")
+        self.scene_meta.pack(side="right")
+
         # ---- 参数区（可滚动，一页到底） ------------------------------
         wrap = tk.Frame(pane, background=T.BG)
-        wrap.grid(row=2, column=0, sticky="nsew")
+        wrap.grid(row=3, column=0, sticky="nsew")
         wrap.rowconfigure(0, weight=1)
         wrap.columnconfigure(0, weight=1)
 
@@ -486,8 +677,13 @@ class App(tk.Tk):
 
         self.form.columnconfigure(0, weight=1)
 
+        # 卡片单独放在一个容器里：筛选时只重排这个容器内的卡片，
+        # 页脚不动，滚动区高度也不会算错
+        self.cards_frame = tk.Frame(self.form, background=T.BG)
+        self.cards_frame.pack(fill="x")
+
         for index, scenario in enumerate(registry.SCENARIOS, 1):
-            self._build_card(self.form, scenario, index)
+            self._build_card(self.cards_frame, scenario, index)
 
         self._build_footer(self.form)
         self._bind_wheel(self.form)
@@ -501,6 +697,7 @@ class App(tk.Tk):
         outer = tk.Frame(parent, background=T.BORDER_SOFT)
         outer.pack(fill="x", padx=T.px(8), pady=(0, T.px(10)))
         self.card_frames[scenario.key] = outer
+        self._card_order.append((scenario.key, outer))
         card = tk.Frame(outer, background=T.PANEL)
         card.pack(fill="both", expand=True, padx=1, pady=1)
 
@@ -743,6 +940,10 @@ class App(tk.Tk):
                    command=self._run_audit).pack(side="left")
         ttk.Button(foot, text="清空", style="Ghost.TButton",
                    command=self._clear_audit).pack(side="left", padx=T.px(6))
+        self.audit_cancel_btn = ttk.Button(foot, text="取消 AI", style="Ghost.TButton",
+                                           command=self._cancel_audit_ai)
+        self.audit_cancel_btn.pack(side="left", padx=T.px(6))
+        self.audit_cancel_btn.state(["disabled"])
 
         # AI 补充是第三层，默认不勾。前两层已经能查掉大部分，联网应该是
         # 用户主动选的动作，不该悄悄发生
@@ -798,6 +999,10 @@ class App(tk.Tk):
         ttk.Button(rfoot, text="复制报告", style="Ghost.TButton",
                    command=self._copy_audit).pack(side="left")
         self._last_audit = None
+        # 切主题会把这一页整页重建；正在跑的旧请求作废，别让 _audit_busy 卡死
+        self._audit_busy = False
+        self._audit_cancel.clear()
+        self._audit_queue = queue.Queue()
         if getattr(self, "audit_source", ""):
             # 切主题会整页重建，把用户粘过的内容放回去，别让人重粘一遍
             self.audit_in.insert("1.0", self.audit_source)
@@ -879,19 +1084,51 @@ class App(tk.Tk):
 
         self._audit_busy = True
         self._ai_result = None
+        self._audit_cancel.clear()
+        with self._audit_stream_lock:
+            self._audit_stream_parts = []
+        self._audit_start_time = time.monotonic()
+        self.audit_cancel_btn.state(["!disabled"])
         self.audit_hint.configure(text="正在做语义分析…")
         self._refresh_audit()
 
         def run():
             try:
-                data = advise.review(text, vendor, known, cfg)
+                data = advise.review(
+                    text, vendor, known, cfg,
+                    on_chunk=self._audit_chunk,
+                    should_cancel=self._audit_cancel.is_set)
             except Exception as exc:  # noqa: BLE001 —— worker 里任何异常都要回主线程
                 data = {"findings": [], "note": "", "redacted": 0,
-                        "error": f"在线分析失败：{exc}"}
+                        "usage": {}, "raw": "", "error": f"在线分析失败：{exc}"}
             self._audit_queue.put(data)
 
         threading.Thread(target=run, daemon=True).start()
         self.after(120, self._audit_ai_poll)
+
+    def _audit_chunk(self, piece: str) -> None:
+        """worker 线程里被调用。只累计片段字数，绝不碰控件。"""
+        with self._audit_stream_lock:
+            self._audit_stream_parts.append(piece)
+
+    def _cancel_audit_ai(self) -> None:
+        if not self._audit_busy or self._audit_cancel.is_set():
+            return
+        self._audit_cancel.set()
+        self.audit_cancel_btn.state(["disabled"])
+        self.audit_hint.configure(text="正在取消…")
+
+    def _audit_progress(self) -> None:
+        elapsed = (max(0.0, time.monotonic() - self._audit_start_time)
+                   if self._audit_start_time else 0.0)
+        with self._audit_stream_lock:
+            chars = sum(len(p) for p in self._audit_stream_parts)
+        text = f"正在做语义分析…　{elapsed:.0f}s"
+        if chars:
+            text += f" · 已接收 {chars} 字"
+        if self._audit_cancel.is_set():
+            text += " · 正在取消…"
+        self.audit_hint.configure(text=text)
 
     def _set_ai_error(self, message: str) -> None:
         self._ai_result = {"findings": [], "note": "", "redacted": 0,
@@ -910,21 +1147,32 @@ class App(tk.Tk):
             data = self._audit_queue.get_nowait()
         except queue.Empty:
             if self._audit_busy:
+                self._audit_progress()
                 self.after(120, self._audit_ai_poll)
             return
 
+        was_cancelled = self._audit_cancel.is_set() and bool(data.get("error"))
         self._audit_busy = False
+        self.audit_cancel_btn.state(["disabled"])
         self._ai_result = data
-        self._on_audit_ai_toggle()
         self._refresh_audit()
+        if was_cancelled:
+            self.audit_hint.configure(text="在线分析已取消，离线两层结果不受影响")
+            self._flash("在线语义分析已取消")
+            return
 
+        self._on_audit_ai_toggle()
         if data.get("error"):
             self._flash(f"AI 补充没跑成：{data['error']}")
         else:
             count = len(data.get("findings") or [])
-            self._flash(f"AI 补充完成，新增 {count} 条")
+            usage = ai_page.usage_text(data.get("usage"))
+            self._flash(f"AI 补充完成，新增 {count} 条"
+                        + (f"（{usage}）" if usage else ""))
 
     def _clear_audit(self) -> None:
+        if self._audit_busy:
+            self._audit_cancel.set()       # 正在跑的那次让它自己退出，结果回来不再上屏
         self.audit_in.delete("1.0", "end")
         self.audit_source = ""
         self._last_audit = None
@@ -1011,10 +1259,16 @@ class App(tk.Tk):
 
         if data.get("error"):
             out.insert("end", f"  没跑成：{data['error']}\n", "dim")
+            raw = (data.get("raw") or "").strip()
+            if raw and "取消" not in data["error"]:
+                out.insert("end", f"  模型原始回复：{raw[:600]}\n", "dim")
             return
 
         if data.get("redacted"):
             out.insert("end", f"  已脱敏 {data['redacted']} 处，原文只在本机\n", "dim")
+        usage_line = ai_page.usage_text(data.get("usage"))
+        if usage_line:
+            out.insert("end", f"  {usage_line}（在线请求）\n", "dim")
 
         findings = data.get("findings") or []
         if not findings:
@@ -1551,18 +1805,32 @@ class App(tk.Tk):
                 out.append(f"{cc} [提示] {item}")
         return "\n".join(out)
 
-    def _build_text_page(self, page, lines) -> None:
+    def _build_help_tools(self, bar) -> None:
+        """使用说明页顶部的小工具条：直接打开出错日志所在目录。"""
+        ttk.Button(bar, text="打开日志目录", style="Ghost.TButton",
+                   command=self._open_log_dir).pack(side="left")
+        ttk.Label(bar, text=f"出错记录：{errorlog.log_path()}",
+                  style="Faint.TLabel").pack(side="left", padx=(T.px(10), 0))
+
+    def _build_text_page(self, page, lines, action=None) -> None:
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+        start = 0
+        if action is not None:
+            tools = tk.Frame(page, background=T.BG)
+            tools.grid(row=0, column=0, columnspan=2, sticky="ew",
+                       pady=(0, T.px(8)))
+            action(tools)
+            start = 1
 
         text = tk.Text(page, background=T.PANEL, foreground=T.FG,
                        insertbackground=T.FG, font=T.FONT_UI,
                        relief="flat", bd=0, wrap="word", padx=T.px(18),
                        pady=T.px(14), selectbackground=T.SEL_BG,
                        selectforeground=T.FG, spacing1=T.px(2), spacing3=T.px(2))
-        text.grid(row=0, column=0, sticky="nsew")
+        text.grid(row=start, column=0, sticky="nsew")
         bar = ttk.Scrollbar(page, orient="vertical", command=text.yview)
-        bar.grid(row=0, column=1, sticky="ns")
+        bar.grid(row=start, column=1, sticky="ns")
         text.configure(yscrollcommand=bar.set)
 
         text.tag_configure("h1", foreground=T.C_HEAD,
@@ -1651,60 +1919,83 @@ class App(tk.Tk):
     # ==================================================================
 
     def _gen_one(self, scenario_key: str) -> None:
+        scenario = registry.get(scenario_key)
+        if scenario.reboot and not self._confirm_reboot([scenario]):
+            self._flash(f"已取消生成【{scenario.name}】")
+            return
         ok = self._generate(scenario_key)
         self._mark_dirty()
         self._refresh_output(keep_scroll=False)
         self._refresh_doc()
-        scenario = registry.get(scenario_key)
         if ok:
-            self._flash(f"已生成【{scenario.name}】的命令，见左侧脚本区")
+            if self.session.is_default(scenario_key):
+                self._flash(f"已生成【{scenario.name}】（参数全是默认值，"
+                            "脚本区已标注，请逐项核对后再下发）", 6500)
+            else:
+                self._flash(f"已生成【{scenario.name}】的命令，见左侧脚本区")
         else:
             self._flash(f"【{scenario.name}】生成失败：{self.errors.get(scenario_key, '')}")
 
     def _gen_all(self) -> None:
-        failed = 0
+        """生成全部「已填参数 / 已生成过」的场景。
+
+        只挑参数和默认值不同、或者之前已经生成过的场景：29 个场景里用户
+        通常只改几个，把默认值也一起生成会多出一大段没人要的默认配置，
+        还会把堆叠这类重启场景带进来。没改过参数的场景仍可单独点「生成脚本」。
+        """
+        targets = []
+        skipped_default = 0
         for scenario in registry.SCENARIOS:
+            if scenario.key in self.order:
+                targets.append(scenario)
+                continue
+            if is_default_params(scenario, self._collect(scenario)):
+                skipped_default += 1
+                continue
+            targets.append(scenario)
+
+        if not targets:
+            self._flash("还没有改过任何场景的参数：先在卡片里填好参数，"
+                        "或单独点某个场景的「生成脚本」。", 6500)
+            return
+
+        reboot_scenes = [scenario for scenario in targets if scenario.reboot]
+        if reboot_scenes and not self._confirm_reboot(reboot_scenes):
+            self._flash("已取消生成（包含重启风险场景）")
+            return
+
+        failed = 0
+        for scenario in targets:
             if not self._generate(scenario.key):
                 failed += 1
         self._mark_dirty()
         self._refresh_output(keep_scroll=False)
         self._refresh_doc()
-        total = len(registry.SCENARIOS)
+
+        done = len(targets) - failed
+        message = f"已生成 {done} 个场景的命令"
+        if skipped_default:
+            message += f"，跳过 {skipped_default} 个未改参数的默认场景"
         if failed:
-            self._flash(f"已生成 {total - failed}/{total} 个场景，另有 {failed} 个场景参数有误")
-        else:
-            self._flash(f"已生成全部 {total} 个场景的命令")
+            message += f"；{failed} 个场景参数有误，见卡片底部红字"
+        self._flash(message, 7000)
+
+    def _confirm_reboot(self, scenarios) -> bool:
+        """``reboot=True`` 的场景会重启设备或中断业务，生成前必须明确确认。"""
+        names = "\n".join(f"· {s.name}" for s in scenarios)
+        return messagebox.askyesno(
+            "重启风险确认",
+            f"下面这些场景会重启设备或造成业务短暂中断：\n\n{names}\n\n"
+            "命令生成后请核对端口名与成员号，并在维护窗口内执行。\n\n确认生成？",
+            icon="warning", default="no", parent=self)
 
     def _generate(self, scenario_key: str) -> bool:
         scenario = registry.get(scenario_key)
         params = self._collect(scenario)
         self.store[(self.vendor_key, scenario_key)] = params
-
-        if not supports(self.vendor_key, scenario_key):
-            self.errors[scenario_key] = f"{self._vendor().name} 不支持本场景"
-            self.results.pop(scenario_key, None)
-            self._update_card_state(scenario_key)
-            return False
-
-        try:
-            result = generate(self.vendor_key, scenario_key, params, scenario)
-        except ValueError as exc:
-            self.errors[scenario_key] = str(exc)
-            self.results.pop(scenario_key, None)
-            self._update_card_state(scenario_key)
-            return False
-        except Exception as exc:  # noqa: BLE001
-            self.errors[scenario_key] = f"生成失败：{exc}"
-            self.results.pop(scenario_key, None)
-            self._update_card_state(scenario_key)
-            return False
-
-        self.results[scenario_key] = result
-        self.errors.pop(scenario_key, None)
-        if scenario_key not in self.order:
-            self.order.append(scenario_key)
+        ok = self.session.generate(scenario_key, params)
         self._update_card_state(scenario_key)
-        return True
+        return ok
 
     def _update_card_state(self, scenario_key: str) -> None:
         label = self.cards.get(scenario_key)
@@ -1720,6 +2011,8 @@ class App(tk.Tk):
         else:
             label.configure(text="尚未生成。填好参数后点右上角「生成脚本」。",
                             style="CardFaint.TLabel")
+        self._refresh_scene_meta()
+        self._refresh_nav()
 
     def _sync_gen_buttons(self) -> None:
         """厂商换了之后，不支持该场景的按钮要跟着禁用。"""
@@ -1733,9 +2026,7 @@ class App(tk.Tk):
                 btn.state(["disabled"])
 
     def _clear_all(self) -> None:
-        self.results.clear()
-        self.errors.clear()
-        self.order.clear()
+        self.session.reset_results(clear_order=True)
         for scenario in registry.SCENARIOS:
             self._update_card_state(scenario.key)
         self._refresh_output()
@@ -1770,8 +2061,7 @@ class App(tk.Tk):
         self._restore_fields()
 
         # 已经生成过的场景，按新厂商重新算一遍
-        self.results.clear()
-        self.errors.clear()
+        self.session.reset_results()
         todo = list(self.order)
         self._sync_gen_buttons()
         for scenario in registry.SCENARIOS:
@@ -1838,28 +2128,9 @@ class App(tk.Tk):
                 parent=self)
             return
 
-        src_key = self.vendor_key
         src = self._vendor()
         dst = next(v for v in VENDORS if v.key == dst_key)
-
-        report: list = []
-        moved = 0
-        skipped: list = []
-        for scenario_key in todo:
-            scenario = registry.get(scenario_key)
-            if not supports(dst_key, scenario_key):
-                skipped.append(scenario.name)
-                continue
-            params = self.store.get((src_key, scenario_key))
-            if params is None:
-                params = {p.key: p.default for p in scenario.params}
-            new_params, pairs = convert.convert_params(
-                params, scenario, src_key, dst_key)
-            self.store[(dst_key, scenario_key)] = new_params
-            moved += 1
-            for pair in pairs:
-                if pair not in report:
-                    report.append(pair)
+        moved, report, skipped = self.session.convert_to(dst_key)
 
         if not moved:
             messagebox.showinfo(
@@ -1961,15 +2232,7 @@ class App(tk.Tk):
         但没点「生成脚本」，这部分也要存下来，不然保存完再打开就丢了。
         """
         self._save_fields()
-
-        params: dict = {}
-        for (vendor_key, scenario_key), values in self.store.items():
-            params.setdefault(vendor_key, {})[scenario_key] = dict(values)
-
-        return project.Project(
-            vendor=self.vendor_key,
-            params=params,
-            order=list(self.order),
+        return self.session.to_project(
             comments=bool(self.show_comment.get()),
             theme="dark" if self.dark else "light",
         )
@@ -1980,19 +2243,11 @@ class App(tk.Tk):
         先把状态写进内存，再整页重建 —— 参数值和厂商都要靠表单重建才能反映出来，
         逐个控件去 set 容易漏掉下拉框的显示文本映射。
         """
-        self.store.clear()
-        for vendor_key, scenes in plan.params.items():
-            for scenario_key, values in scenes.items():
-                self.store[(vendor_key, scenario_key)] = dict(values)
-
-        valid = {v.key for v in VENDORS}
-        self.vendor_key = plan.vendor if plan.vendor in valid else VENDORS[0].key
+        todo = self.session.load_project(plan)
         self.vendor_var.set(self.vendor_key)   # Radiobutton 的 command 只在点击时触发，这里不会误触
-
-        self.results.clear()
-        self.errors.clear()
-        self.order.clear()
         self.show_comment.set(bool(plan.comments))
+        self.search_var.set("")                # 打开新方案时把筛选清掉，免得场景被藏起来
+        self.group_var.set(GROUP_ALL)
 
         if (plan.theme == "dark") != self.dark:
             self.dark = plan.theme == "dark"
@@ -2004,10 +2259,8 @@ class App(tk.Tk):
         finally:
             self._silent = False
 
-        known = {s.key for s in registry.SCENARIOS}
-        for scenario_key in plan.order:
-            if scenario_key in known:
-                self._generate(scenario_key)
+        for scenario_key in todo:
+            self._generate(scenario_key)
 
         self._refresh_output(keep_scroll=False)
         self._refresh_doc()
@@ -2129,92 +2382,11 @@ class App(tk.Tk):
     # ==================================================================
 
     def _active_keys(self) -> list:
-        return [s.key for s in registry.SCENARIOS if s.key in self.results]
+        return self.session.active_keys()
 
     def _script_text(self) -> str:
-        keys = self._active_keys()
-        if not keys:
-            return ""
-        if not self.show_comment.get():
-            # 取消勾选「保留注释」= 只要命令，整段可以直接粘到设备上跑
-            return self._plain_text(keys)
-
-        vendor = self._vendor()
-        width = 68
-        out = [
-            "#" + "=" * width,
-            f"# {vendor.name} · {vendor.platform}",
-            f"# {APP_NAME} · 一键配置脚本 · 共 {len(keys)} 个场景",
-            "# 下发前请核对软件版本与端口名",
-            "#" + "=" * width,
-        ]
-        if self.convert_note:
-            out.append("#" + "-" * width)
-            for line in self.convert_note:
-                out.append(f"# [转换] {line}")
-            out.append("#" + "-" * width)
-        for index, key in enumerate(keys, 1):
-            scenario = registry.get(key)
-            result = self.results[key]
-            out.append("")
-            out.append(RULE)
-            out.append(f"# 【{index}】{scenario.name}　（{scenario.group}）")
-            out.append(RULE)
-            for block in result.blocks:
-                if block.title:
-                    out.append("")
-                    out.append(f"# ---- {block.title} ----")
-                if block.comment:
-                    for line in block.comment.splitlines():
-                        out.append(f"# {line}" if line.strip() else "#")
-                out.extend(block.lines)
-            if result.warnings:
-                out.append("")
-                for item in result.warnings:
-                    out.append(f"# [风险] {item}")
-            if result.notes:
-                out.append("")
-                for item in result.notes:
-                    out.append(f"# [提示] {item}")
-        out.append("")
-        out.append("#" + "=" * width)
-        out.append("# 说明：命令格式仅供参考！相同配置核对后复制粘贴到设备即可。")
-        out.append("#" + "=" * width)
-
-        failed = [k for k in self.order if k in self.errors]
-        if failed:
-            out.append("")
-            for key in failed:
-                out.append(f"# [未生成] {registry.get(key).name}：{self.errors[key]}")
-        # 多个场景拼在一起会有重复的 system-view 和好几次保存，
-        # 同一条提示也可能被 registry 和厂商模块各写一遍，这里统一收干净
-        return "\n".join(
-            compose.tidy_commands(compose.dedup_lines(out), self.vendor_key))
-
-    def _plain_text(self, keys) -> str:
-        """只输出命令本身：分节标题、说明、风险提示、IOS 的 ! 注释全部去掉。
-
-        直接删以 # / ! 开头的行（两家 CLI 里这两个字符都不可能出现在命令开头），
-        场景之间用空行隔开，末尾不留空行。
-        """
-        out: list[str] = []
-        for key in keys:
-            result = self.results[key]
-            start = len(out)
-            for block in result.blocks:
-                for line in block.lines:
-                    text = line.rstrip()
-                    if not text.strip():
-                        continue
-                    if text.lstrip()[:1] in ("#", "!"):
-                        continue
-                    out.append(text)
-            if len(out) > start:
-                out.append("")
-        while out and not out[-1].strip():
-            out.pop()
-        # 纯命令模式更需要整理：重复的进视图和保存命令在设备上看着很刺眼
-        return "\n".join(compose.tidy_commands(out, self.vendor_key))
+        """脚本区文本由会话层拼装（注释开关在这里传进去）。"""
+        return self.session.script_text(bool(self.show_comment.get()))
 
     def _refresh_output(self, keep_scroll: bool = True) -> None:
         text = self._current_text()
@@ -2300,18 +2472,7 @@ class App(tk.Tk):
     # ==================================================================
 
     def _merged(self):
-        keys = self._active_keys()
-        if not keys:
-            return None
-        merged = GenResult(
-            vendor_name=self._vendor().name,
-            scenario_name=f"当前脚本区已生成的 {len(keys)} 个配置场景",
-        )
-        for key in keys:
-            merged.blocks.extend(self.results[key].blocks)
-            merged.notes.extend(self.results[key].notes)
-            merged.warnings.extend(self.results[key].warnings)
-        return merged
+        return self.session.merged()
 
     def _doc_lines(self) -> list:
         mode = self.doc_mode.get()
@@ -2348,7 +2509,7 @@ class App(tk.Tk):
         if merged is None:
             self.doc_meta.configure(text="")
         else:
-            hit, total, _miss = explain.coverage(self.vendor_key, merged)
+            hit, total, _miss = self.session.coverage()
             self.doc_meta.configure(text=f"命令详解覆盖 {hit}/{total} 行")
 
     @staticmethod
@@ -2484,8 +2645,7 @@ class App(tk.Tk):
             parts.append(f"方案：{self.project_path.name}"
                          + ("（未保存）" if self.dirty else ""))
         if keys:
-            merged = self._merged()
-            hit, total, _miss = explain.coverage(self.vendor_key, merged)
+            hit, total, _miss = self.session.coverage()
             parts.append(f"已生成 {len(keys)}/{len(registry.SCENARIOS)} 个场景")
             parts.append(f"该厂商命令详解覆盖 {hit}/{total} 行")
         else:
@@ -2526,8 +2686,13 @@ class App(tk.Tk):
             "",
             "1. 在「一键生成配置命令」页右上角选设备厂商。",
             "2. 在右边一页到底的参数区里，找到你要配的场景，填参数。",
+            "   顶部工具条可以搜索（场景名 / 摘要 / 参数名）、按分组筛选，",
+            "   或者用「跳到」下拉直接定位——带 ✓ / · / ✗ 的就是生成状态。",
             "3. 点这个场景右上角的「生成脚本」，这段命令就落到左边的脚本区。",
-            "   想一次全要，就点最上面的「生成全部场景」。",
+            "   想一次全要，就点最上面的「生成全部场景」：它只生成改过参数",
+            "   （或之前生成过）的场景，没动过的默认配置不会一起堆进去。",
+            "   堆叠 / IRF / VSU 这类会重启设备的场景，生成前还会再确认一次；",
+            "   全用默认值生成的段落会标上「[默认参数]」，提醒你逐项核对。",
             "4. 点「复制脚本」直接粘到设备终端，或点「导出」存成 txt。",
             "5. 想搞清楚每条命令在干嘛，切到「设备命令详解」页。",
             "",
@@ -2540,6 +2705,10 @@ class App(tk.Tk):
             "和密钥。地址填 OpenAI 兼容的就行——DeepSeek、通义、智谱、本地 ollama",
             "都能用，换一家只改地址，不用换版本。密钥存在 %APPDATA% 下，用 Windows",
             "自带的 DPAPI 加密，只有本机能解开，也不会写进方案文件。",
+            "地址安全：本机 / 内网模型（localhost、127.0.0.1、192.168.x.x 等）可以用 http，",
+            "但 http 只有回环地址能同时带密钥；公网地址必须 https，否则程序直接拒绝。",
+            "请求进行中状态行会显示耗时和已接收字数，可以点「取消」中断；",
+            "服务端返回用量时显示本次 token 数；解析失败会把模型原始回复留一段在输出区。",
             "",
             "有一条要记住：AI 只负责填参数，命令始终由本工具的模板拼出来。",
             "它不写命令，也不改你的配置。",
@@ -2716,6 +2885,13 @@ class App(tk.Tk):
             "凡命令随版本变化的地方，结果里会明确标注「部分版本」，",
             "并提示你用 ? 补全确认，而不是假装四家各版本都通用。",
             "",
+            "━━ 出错时看日志 ━━",
+            "",
+            "窗口版程序没有控制台，异常不会弹黑框。未捕获的错误都会写到",
+            "%APPDATA%\\YangSwitchKit\\logs\\error.log（超过 512 KB 滚成 error.log.1），",
+            "里面只有时间、版本、来源和堆栈，不含参数值或密钥。",
+            "本页上方的「打开日志目录」按钮可以直接打开它；反馈问题时附上日志末尾。",
+            "",
             "━━ 边界，请务必知道 ━━",
             "",
             "· 这个工具保证的是「命令拼写与语法结构」正确，",
@@ -2742,25 +2918,128 @@ class App(tk.Tk):
             "凡随软件版本变化的命令，均在结果中标注版本差异，\n"
             "不假装四家、各版本都能通用。\n\n"
             "配置类操作有风险，下发前请核对端口名与版本，\n"
-            "并提前备份设备现有配置。",
+            "并提前备份设备现有配置。\n\n"
+            f"出错日志：{errorlog.log_path()}",
         )
 
-    def _toggle_theme(self) -> None:
-        """浅色 / 深色互换。颜色是控件创建时读的，所以整页重建一次。"""
-        # 重建会把 Notebook 打回第一页，先记住用户停在哪一页
+    def _open_log_dir(self) -> None:
         try:
-            current = self.pages.index(self.pages.select())
-        except Exception:  # noqa: BLE001
-            current = 0
+            target = errorlog.open_log_dir()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打不开日志目录",
+                                 f"{errorlog.log_dir()}\n\n{exc}")
+            return
+        self._flash(f"已打开日志目录：{target}")
 
+    def _toggle_theme(self) -> None:
+        """浅色 / 深色互换。
+
+        颜色是控件创建时读的，所以还是要整页重建；但重建前把当前页签、
+        各文本区的滚动位置、两处分栏和焦点控件记下来，重建后恢复，
+        不让用户「切一下主题回到顶部」。
+        """
+        state = self._capture_view()
         self.dark = not self.dark
         T.apply(self, self.scale, self.dark)
+        self._pending_sash = state["sash"][0]
+        self._pending_ai_sash = state["sash"][1]
         self._build_all()
+        self._restore_view(state)
 
+    # ------------------------------------------------------------------
+    # 主题重建时的视图状态保存 / 恢复
+    # ------------------------------------------------------------------
+
+    #: 切主题重建后要恢复滚动位置的那些文本区（属性名）
+    _VIEW_TEXTS = ("canvas", "out", "doc", "audit_in", "audit_out",
+                   "diff_out", "diag_out", "verify_text", "help_text")
+
+    def _widget_path(self, widget):
+        """从 App 到 widget 的子控件索引路径；结构重建后顺序不变，可按图索骥。"""
+        path: list = []
+        node = widget
+        while node is not None and node is not self:
+            parent = getattr(node, "master", None)
+            if parent is None:
+                return None
+            try:
+                path.append(parent.winfo_children().index(node))
+            except (ValueError, tk.TclError):
+                return None
+            node = parent
+        return list(reversed(path)) if node is self else None
+
+    def _widget_at_path(self, path):
+        node = self
+        for index in path or ():
+            try:
+                node = node.winfo_children()[index]
+            except (IndexError, tk.TclError):
+                return None
+        return node
+
+    def _capture_view(self) -> dict:
+        state = {"page": 0, "y": {}, "sash": [None, None], "focus": None}
         try:
-            self.pages.select(current)
-        except Exception:  # noqa: BLE001
+            state["page"] = self.pages.index(self.pages.select())
+        except (tk.TclError, ValueError):
             pass
+        for name in self._VIEW_TEXTS:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                state["y"][name] = widget.yview()[0]
+            except tk.TclError:
+                pass
+        panes = (getattr(self, "paned", None),
+                 getattr(getattr(self, "ai_page", None), "result_paned", None))
+        for index, paned in enumerate(panes):
+            if paned is None:
+                continue
+            try:
+                state["sash"][index] = paned.sashpos(0)
+            except tk.TclError:
+                pass
+        try:
+            focused = self.focus_get()
+        except (tk.TclError, KeyError):
+            focused = None
+        if focused is not None and focused is not self:
+            path = self._widget_path(focused)
+            if path:
+                state["focus"] = path
+        return state
+
+    def _restore_view(self, state: dict) -> None:
+        if not state:
+            return
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            return
+        try:
+            page = int(state.get("page", 0))
+            if 0 <= page < len(self.pages.tabs()):
+                self.pages.select(page)
+        except (tk.TclError, ValueError):
+            pass
+        for name, frac in state.get("y", {}).items():
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.yview_moveto(frac)
+            except tk.TclError:
+                pass
+        focus_path = state.get("focus")
+        if focus_path:
+            widget = self._widget_at_path(focus_path)
+            if widget is not None:
+                try:
+                    widget.focus_set()
+                except tk.TclError:
+                    pass
 
     # ------------------------------------------------------------------
     # 滚动与折行

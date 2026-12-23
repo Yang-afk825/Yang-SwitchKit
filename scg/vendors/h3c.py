@@ -19,21 +19,8 @@ _SAVE = ("return", "save force")
 
 
 def _if_blocks(port_list, body, indent=" ") -> list[str]:
-    """生成接口配置块；端口连续时合并成 interface range。"""
-    if not port_list:
-        return []
-    ok, first, last = ports.sequential(port_list)
-    if ok:
-        lines = [f"interface range {first} to {last}"]
-        lines += [indent + ln for ln in body]
-        lines.append(" quit")
-        return lines
-    out: list[str] = []
-    for name in port_list:
-        out.append(f"interface {name}")
-        out += [indent + ln for ln in body]
-        out.append(" quit")
-    return out
+    """生成接口配置块；端口连续时合并成 interface range（公共实现在 base.if_blocks）。"""
+    return B.if_blocks(port_list, body, indent=indent, exit_cmd=" quit")
 
 
 # --------------------------------------------------------------------------
@@ -1454,11 +1441,4 @@ _HANDLERS = {
 }
 
 
-def generate(scenario_key: str, params: dict, scenario) -> GenResult:
-    fn = _HANDLERS.get(scenario_key)
-    if fn is None:
-        raise ValueError(f"{VENDOR.name} 暂不支持场景：{scenario.name}")
-    result = fn(params, scenario)
-    for n in scenario.notes:
-        result.notes.append(n)
-    return result
+generate = B.make_generate(_HANDLERS, VENDOR)

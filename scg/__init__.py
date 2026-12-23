@@ -4,6 +4,7 @@
 「代码里一个版本、界面显示另一个版本」的情况。
 """
 
-__version__ = "3.4.2"
+__version__ = "3.5.0"
 __all__ = ["model", "ports", "registry", "vendors", "explain", "project",
-           "rollback", "blueprint", "audit", "diffcfg", "diagnose"]
+           "rollback", "blueprint", "audit", "diffcfg", "diagnose",
+           "session", "errorlog"]

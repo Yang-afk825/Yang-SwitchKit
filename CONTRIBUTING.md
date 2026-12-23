@@ -55,13 +55,17 @@ def _lag(p, scenario) -> GenResult:
 `p` 是参数字典（字符串值，直接取自界面），`scenario` 是 registry 里那个场景对象。
 返回值用 `base.py` 里的 `GenResult` / `Block` 构造，不要自己拼字符串返回。
 
-改完必须跑三个检查，三个都过才算完：
+改完必须把自检全跑一遍（离线用例 + 界面冒烟），再确认能打包：
 
 ```bash
-python tools/smoke_test.py     # 116 组能不能都生成出来
-python tools/golden_test.py    # 输出有没有被意外改动（会打印 diff）
+python tools/run_all.py --ui   # 用带 Tkinter 的 Python 3.12；没有图形环境去掉 --ui
 python build.py                # 能不能打包成 exe
 ```
+
+`run_all.py` 会依次跑 `tools/` 下的全部检查脚本（smoke / golden / convert / project /
+compose / changekit / snapshot / rollback / blueprint / audit / baseline / ai / errorlog /
+contract / view_audit / ui_smoke），任一失败退出码非 0。
+只跑其中一个也可以：`python tools/run_all.py --only golden_test`。
 
 ---
 
@@ -153,9 +157,9 @@ D("命令的中文名", "二层",
 **第 4 步：跑测试、更新快照**
 
 ```bash
-python tools/smoke_test.py
-python tools/golden_test.py            # 会提示缺少新场景的快照
+python tools/run_all.py --ui           # 会提示缺少新场景的快照并让 golden_test 失败
 python tools/golden_test.py --update
+python tools/run_all.py --ui
 ```
 
 覆盖率、预期失败、快照三项全绿再提交。
@@ -164,18 +168,19 @@ python tools/golden_test.py --update
 
 ## 五、提交前检查清单
 
-- [ ] `python tools/smoke_test.py` 全部通过
-- [ ] `python tools/golden_test.py` 结论是「全部一致」（或 diff 符合预期且已 `--update`）
+- [ ] `python tools/run_all.py --ui` 全部通过（离线用例 + 界面冒烟；没图形环境可只跑离线部分）
+- [ ] `golden_test.py` 结论是「全部一致」（或 diff 符合预期且已 `--update`）
 - [ ] 详解覆盖率仍是 100%，新命令都在 `explain.py` 里有条目
-- [ ] 新增场景在四个厂商文件里都注册了（或明确标注某家不支持）
-- [ ] 动过 `scg/project.py` 就追加跑 `python tools/project_test.py`
-- [ ] 动过 `scg/compose.py`、或改了任何厂商的 `_ENTER` / `_SAVE` 常量，
-      追加跑 `python tools/compose_test.py`
-- [ ] 动过 `scg/ui/` 就追加跑 `python tools/ui_smoke.py`
-- [ ] 改过思科 / 锐捷的任何块，追加跑 `python tools/view_audit.py`，
-      确认没有特权命令落在配置视图里
+- [ ] 新增场景在四个厂商文件里都注册了（`_HANDLERS` 对齐；`contract_test.py` 会检查）
+- [ ] `contract_test.py` 通过：注册表 / 厂商 / 公共层 / 详解 doc 键 / Session 契约
+- [ ] 改过 `scg/ai/` 时看 `ai_test.py`（地址安全 / 取消 / usage / 规则召回都要绿）
+- [ ] 改过思科 / 锐捷的任何块，确认 `run_all.py` 里的 `view_audit` 是
+      「0 个存在视图错误」——没有特权命令落在配置视图里
+- [ ] 改了用户可见行为就同步 `CHANGELOG.md`、`README.md` 与相关文档里的规模 / 命令说明
 - [ ] 注释和说明用中文，语气跟现有代码保持一致
-- [ ] `python build.py` 能打出 exe
+- [ ] `python build.py` 能打出 exe，且 `python tools/verify_exe.py` 通过
+- [ ] 打包 / 带界面的测试用带 Tkinter 的 Python 3.12（Windows 官方安装包自带），
+      不要用没有 Tk 的解释器去跑 `ui_smoke.py`
 
 ---
 

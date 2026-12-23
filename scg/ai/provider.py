@@ -30,10 +30,12 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import OVERALL_DEADLINE, PROBE_TIMEOUT, AIConfig
+from .. import __version__
+from .config import (OVERALL_DEADLINE, PROBE_TIMEOUT, AIConfig,
+                     check_base_url)
 
 #: 有些网关会拦空 UA，带一个正常的
-_USER_AGENT = "YangSwitchKit/2.2 (+https://github.com/Yang-afk825)"
+_USER_AGENT = f"YangSwitchKit/{__version__} (+https://github.com/Yang-afk825)"
 
 #: 错误码 → 给用户看的一句话。顺序无关，按 code 取。
 _MESSAGES = {
@@ -46,6 +48,8 @@ _MESSAGES = {
     "server": "服务端出错，不是你的问题，稍后重试",
     "bad_format": "模型没有按要求返回结构化的内容",
     "web_unavailable": "当前版本没有可用的联网组件",
+    "cancelled": "已取消本次请求",
+    "insecure_url": "接口地址不安全，已被拒绝",
 }
 
 
@@ -98,10 +102,40 @@ class Provider:
     它只应该做「把文本塞进队列」这种动作，绝不能碰任何界面控件。
     """
 
-    def __init__(self, cfg: AIConfig, on_chunk=None):
+    def __init__(self, cfg: AIConfig, on_chunk=None, should_cancel=None):
         self.cfg = cfg
         self.on_chunk = on_chunk
         self.last_raw = ""      # 上一次的完整响应原文，排查用
+        #: 返回 True 表示用户已经点了取消；在发起前和每读到一个流片段时检查
+        self.should_cancel = should_cancel
+        self.last_usage = {}    # 最近一次请求的 usage（服务端返回时才有）
+        self.usage_total = {}   # 本次 Provider 实例所有请求累计的 usage
+
+    # ------------------------------------------------------------------
+    # 取消 / 用量
+    # ------------------------------------------------------------------
+
+    def _check_cancel(self) -> None:
+        should_cancel = getattr(self, "should_cancel", None)
+        if should_cancel is not None and should_cancel():
+            raise AIError("cancelled")
+
+    def _record_usage(self, data) -> None:
+        """服务端返回 usage 时记录；没返回就什么都不做（不伪造 token 数）。"""
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            return
+        clean = {k: int(v) for k, v in usage.items()
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        if not clean:
+            return
+        if not hasattr(self, "last_usage"):
+            self.last_usage = {}
+        if not hasattr(self, "usage_total"):
+            self.usage_total = {}
+        self.last_usage = dict(clean)
+        for k, v in clean.items():
+            self.usage_total[k] = self.usage_total.get(k, 0) + v
 
     # ------------------------------------------------------------------
     # 对外
@@ -170,6 +204,13 @@ class Provider:
             self.cfg.endpoint(), data=payload, method="POST", headers=headers)
 
     def _post(self, messages: list, want_json: bool, max_tokens: int = 1200) -> str:
+        # 传输层再挡一次：配置文件可能被手改成 http:// 公网地址，
+        # 密钥和配置内容不能明文发出去（设置弹窗保存时已经拦了一道）
+        url_err = check_base_url(self.cfg.base_url, self.cfg.key)
+        if url_err:
+            raise AIError("insecure_url", url_err)
+        self._check_cancel()
+        self.last_usage = {}
         payload = json.dumps(self._payload(messages, want_json, max_tokens),
                              ensure_ascii=False).encode("utf-8")
         req = self._request(payload)
@@ -177,6 +218,7 @@ class Provider:
         deadline = time.monotonic() + OVERALL_DEADLINE
         try:
             with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
+                self._check_cancel()
                 if self.cfg.stream:
                     text = self._read_stream(resp, deadline)
                 else:
@@ -208,6 +250,7 @@ class Provider:
             data = json.loads(body)
         except Exception:  # noqa: BLE001
             raise AIError("bad_format", "服务端返回的不是 JSON", body[:800]) from None
+        self._record_usage(data)
         return self._content_of(data, body)
 
     def _read_stream(self, resp, deadline: float) -> str:
@@ -224,6 +267,7 @@ class Provider:
         plain: list = []
 
         for raw in resp:
+            self._check_cancel()
             if time.monotonic() > deadline:
                 raise AIError("timeout", f"响应超过 {OVERALL_DEADLINE} 秒，已中断")
             line = raw.decode("utf-8", "replace").strip()
@@ -246,8 +290,10 @@ class Provider:
             except Exception:  # noqa: BLE001
                 continue                    # 单条坏片段不该让整次请求失败
 
-            if isinstance(chunk, dict) and chunk.get("base_resp"):
-                self._raise_vendor_error(chunk, payload)
+            if isinstance(chunk, dict):
+                if chunk.get("base_resp"):
+                    self._raise_vendor_error(chunk, payload)
+                self._record_usage(chunk)   # usage 可能在 choices 为空的最后一帧
 
             choices = chunk.get("choices") or []
             if not choices:
@@ -259,8 +305,9 @@ class Provider:
                 if self.on_chunk is not None:
                     self.on_chunk(piece)
             if choices[0].get("finish_reason"):
-                # 结束标记之后可能还有一行 [DONE]，但内容已经完整了
-                break
+                # 不在这里 break：有的网关在结束帧后还会补一帧 choices=[] 的
+                # usage，再跟一行 [DONE]；读到头才能把用量记下来
+                continue
 
         text = "".join(parts)
         if text.strip():
@@ -270,7 +317,9 @@ class Provider:
         if plain:
             body = "".join(plain)
             try:
-                return self._content_of(json.loads(body), body)
+                data = json.loads(body)
+                self._record_usage(data)
+                return self._content_of(data, body)
             except AIError:
                 raise
             except Exception:  # noqa: BLE001

@@ -189,6 +189,46 @@ def is_local_url(url: str) -> bool:
     return ip.is_loopback or ip.is_private
 
 
+def url_host(url: str) -> str:
+    """取主机名；解析失败返回空串。给设置页显示「将连接到哪台主机」用。"""
+    try:
+        return urlsplit((url or "").strip()).hostname or ""
+    except ValueError:
+        return ""
+
+
+def check_base_url(url: str, key: str = "") -> str:
+    """校验接口地址的安全性。合法返回空串，否则返回一句给用户看的拒绝原因。
+
+    规则：
+    - 只认 http / https，且必须带主机名；
+    - 公网地址必须用 https——http 明文会把密钥和整段配置送上公网；
+    - 本机 / 内网地址允许 http（本地 ollama、vLLM 的常见用法），但如果同时
+      填了密钥，只放行真正回环地址（localhost / 127.0.0.1 / ::1）：
+      给内网模型配密钥还把请求明文发到局域网，和用公网 http 是一回事。
+    """
+    text = (url or "").strip()
+    if not text:
+        return "接口地址不能为空。"
+    try:
+        host = (urlsplit(text).hostname or "").lower()
+        parsed = urlsplit(text)
+    except ValueError:
+        return "接口地址写法有误，请检查。"
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not host:
+        return "接口地址要以 http:// 或 https:// 开头，并带主机名。"
+    if parsed.scheme == "https":
+        return ""
+    if not is_local_url(text):
+        return ("公网地址必须用 https://（http 会明文传输密钥和配置内容）；"
+                "本机或内网模型（localhost / 127.0.0.1 / 192.168.x.x 等）才可以用 http。")
+    with_key = bool((key or "").strip())
+    if with_key and host not in ("localhost", "127.0.0.1", "::1"):
+        return ("http:// 只有本机回环地址（localhost / 127.0.0.1 / ::1）可以同时带密钥；"
+                "内网模型请把密钥留空，或者改用 https://。")
+    return ""
+
+
 def build_endpoint(base_url: str, path: str = "/chat/completions") -> str:
     """把用户填的地址补成完整的接口地址。
 

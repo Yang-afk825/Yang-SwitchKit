@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -35,6 +36,23 @@ from . import theme as T
 
 #: 主线程轮询间隔。100ms 对手感来说够了，也不会白烧 CPU
 POLL_MS = 100
+
+
+def usage_text(usage) -> str:
+    """把服务端返回的 usage 变成一行短文案；没返回时返回空串。"""
+    if not isinstance(usage, dict):
+        return ""
+    total = usage.get("total_tokens")
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    bits = []
+    if total:
+        bits.append(f"共 {int(total)} tokens")
+    if prompt is not None:
+        bits.append(f"入 {int(prompt)}")
+    if completion is not None:
+        bits.append(f"出 {int(completion)}")
+    return "用量：" + " / ".join(bits) if bits else ""
 
 #: 这些参数是「口」。复制到对端时只换它们，其余一律照搬
 _PORT_PARAM_KEYS = ("ports", "edge_ports", "trust_ports", "user_ports",
@@ -78,6 +96,10 @@ class AIPage:
         self._queue: queue.Queue = queue.Queue()
         self._busy = False
         self._chunk_count = 0
+        self._cancel = threading.Event()      # 用户点了「取消」；worker 在流片段间检查
+        self._stream_lock = threading.Lock()
+        self._stream_parts: list = []         # worker 写入的流式片段，主线程读字数
+        self._start_time = 0.0
 
         # 命令区的状态：本端文本、对端文本、以及「复制到对端」要用的上下文
         self._local_text = ""
@@ -173,6 +195,10 @@ class AIPage:
         self.intent_btn = ttk.Button(tools, text="解析并填入表单",
                                      style="Gen.TButton", command=self._run_intent)
         self.intent_btn.pack(side="left")
+        self.intent_cancel_btn = ttk.Button(tools, text="取消", style="Ghost.TButton",
+                                            command=self._cancel_request)
+        self.intent_cancel_btn.pack(side="left", padx=(T.px(6), 0))
+        self.intent_cancel_btn.state(["disabled"])
 
         # 原来这里有个「参数齐了也先让我确认」勾选框。它的存在本身就是
         # 设计失误：勾上之后每句话都要多点一次，不勾又不知道自己该不该勾。
@@ -201,13 +227,18 @@ class AIPage:
         self.app.after(150, self._set_result_sash)
 
     def _set_result_sash(self) -> None:
-        """上面解析结果给 45%，剩下给命令。命令是主角，但参数得够看。"""
+        """上面解析结果给 45%，剩下给命令；切主题时保留原位置。"""
+        pending = getattr(self.app, "_pending_ai_sash", None)
         try:
+            if pending is not None:
+                self.result_paned.sashpos(0, int(pending))
+                self.app._pending_ai_sash = None
+                return
             total = self.result_paned.winfo_height()
             if total > 120:
                 self.result_paned.sashpos(0, int(total * 0.45))
         except tk.TclError:
-            pass
+            self.app._pending_ai_sash = None
 
     def _build_parse_pane(self, parent) -> None:
         pane = tk.Frame(parent, background=T.PANEL)
@@ -361,7 +392,12 @@ class AIPage:
             return
         self._busy = True
         self._chunk_count = 0
+        self._cancel.clear()
+        with self._stream_lock:
+            self._stream_parts = []
+        self._start_time = time.monotonic()
         self.intent_btn.state(["disabled"])
+        self.intent_cancel_btn.state(["!disabled"])
         self._status("正在解析…")
 
         def run():
@@ -385,20 +421,57 @@ class AIPage:
             payload, exc = self._queue.get_nowait()
         except queue.Empty:
             if self._busy:
+                self._refresh_progress()      # 请求还在跑：把耗时 / 已接收字数显示出来
                 self.app.after(POLL_MS, self._poll)
             return
 
         self._busy = False
         self.intent_btn.state(["!disabled"])
+        self.intent_cancel_btn.state(["disabled"])
         if exc is not None:
             self._status(f"失败：{exc}")
             self._write_intent(f"失败：{exc}", "err")
             return
         self._after_intent(payload)
 
+    def _cancel_request(self) -> None:
+        """用户点「取消」：置位标志，worker 在下一个流片段前后退出。"""
+        if not self._busy or self._cancel.is_set():
+            return
+        self._cancel.set()
+        self._status("正在取消…")
+        self.intent_cancel_btn.state(["disabled"])
+
+    def _refresh_progress(self) -> None:
+        """worker 在后台跑的时候，主线程每 100ms 刷一次进度文字。"""
+        elapsed = max(0.0, time.monotonic() - self._start_time) if self._start_time else 0.0
+        with self._stream_lock:
+            chars = sum(len(piece) for piece in self._stream_parts)
+        text = f"正在解析…　{elapsed:.0f}s"
+        if chars:
+            text += f" · 已接收 {chars} 字"
+        if self._cancel.is_set():
+            text += " · 正在取消…"
+        self._status(text)
+
     def _on_chunk(self, piece: str) -> None:
-        """worker 线程里被调用。只累加计数，不碰控件。"""
-        self._chunk_count += 1
+        """worker 线程里被调用。只计数并缓存片段，绝不碰控件。"""
+        with self._stream_lock:
+            self._chunk_count += 1
+            self._stream_parts.append(piece)
+
+    @staticmethod
+    def _usage_text(usage) -> str:
+        return usage_text(usage)
+
+    def _write_raw(self, raw: str) -> None:
+        """解析失败时把模型原始回复留一段，方便判断是格式问题还是答非所问。"""
+        text = (raw or "").strip()
+        if not text:
+            return
+        if len(text) > 600:
+            text = text[:600] + " …（已截断）"
+        self._write_intent("模型原始回复：" + text, "dim")
 
     # ==================================================================
     # 解析与回填
@@ -436,16 +509,25 @@ class AIPage:
         vendor_key = self._target_vendor()
 
         def worker():
-            return mods["intent"].resolve(text, vendor_key, cfg,
-                                          on_chunk=self._on_chunk)
+            return mods["intent"].resolve(
+                text, vendor_key, cfg, on_chunk=self._on_chunk,
+                should_cancel=self._cancel.is_set)
 
         self._start(worker)
 
     def _after_intent(self, result) -> None:
         self._clear()
+        usage_line = self._usage_text(getattr(result, "usage", None))
 
         if result.error:
+            if self._cancel.is_set():
+                self._write_intent("已取消本次请求。", "dim")
+                self._status("已取消")
+                return
             self._write_intent(f"没解析出来：{result.error}", "err")
+            self._write_raw(getattr(result, "raw", ""))
+            if usage_line:
+                self._write_intent(usage_line, "dim")
             self._status("解析失败")
             return
 
@@ -493,7 +575,10 @@ class AIPage:
             for item in result.dropped:
                 self._write_intent("  " + item, "dim")
 
-        self._status(f"解析完成（{self._chunk_count} 段）")
+        if usage_line:
+            self._write_intent(usage_line, "dim")
+        self._status(f"解析完成（{self._chunk_count} 段）"
+                     + (f" · {usage_line}" if usage_line else ""))
 
         if not scenario:
             return
@@ -783,6 +868,67 @@ class AIPage:
         self._clear_commands()
 
     # ==================================================================
+    # 切主题整页重建时的状态保存 / 恢复
+    # ==================================================================
+
+    @staticmethod
+    def _dump_widget(widget) -> list:
+        """把 Text 内容连同标签一起导出来（只取文本和 tag，不取图片/窗口）。"""
+        return [tuple(item) for item in widget.dump(
+            "1.0", "end-1c", text=True, tag=True)]
+
+    @staticmethod
+    def _load_dump(widget, items) -> None:
+        """把 ``_dump_widget`` 的结果写回一个只读 Text。"""
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        active: list = []
+        for item in items or ():
+            if len(item) < 2:
+                continue
+            kind, value = item[0], item[1]
+            if kind == "tagon":
+                if value not in active:
+                    active.append(value)
+            elif kind == "tagoff":
+                if value in active:
+                    active.remove(value)
+            elif kind == "text" and value:
+                widget.insert("end", value, tuple(active))
+        widget.configure(state="disabled")
+
+    def snapshot_state(self) -> dict:
+        """主题重建前保存：输入框、解析结果（含着色）、命令区状态与状态行。"""
+        return {
+            "intent": self.intent_input.get("1.0", "end").rstrip("\n"),
+            "intent_out": self._dump_widget(self.intent_out),
+            "status": self.intent_status.cget("text"),
+            "vendor": self.vendor_box.get(),
+            "local": self._local_text,
+            "peer": self._peer_text,
+            "peer_label": self._peer_label,
+            "ctx": self._pair_ctx,
+        }
+
+    def restore_state(self, snap: dict) -> None:
+        if not snap:
+            return
+        self.intent_input.delete("1.0", "end")
+        self.intent_input.insert("1.0", snap.get("intent", ""))
+        if "intent_out" in snap:
+            self._load_dump(self.intent_out, snap["intent_out"])
+        self.intent_status.configure(text=snap.get("status", "Ctrl+Enter 也可以"))
+        vendor_name = snap.get("vendor", "")
+        if vendor_name in [v.name for v in VENDORS]:
+            self.vendor_box.set(vendor_name)
+        self._local_text = snap.get("local", "")
+        self._peer_text = snap.get("peer", "")
+        self._peer_label = snap.get("peer_label", "")
+        self._pair_ctx = snap.get("ctx")
+        self._render_commands()
+        self._refresh_peer_btn()
+
+    # ==================================================================
     # 设置
     # ==================================================================
 
@@ -833,6 +979,7 @@ class SettingsDialog(tk.Toplevel):
             ("模型名", "model", "如 deepseek-chat、qwen-plus、llama3.1"),
         )
         self.vars = {}
+        self._url_hint_label = None
         for i, (label, key, hint) in enumerate(rows):
             ttk.Label(box, text=label).grid(row=i * 2, column=0, sticky="w",
                                             pady=(0, T.px(2)))
@@ -840,9 +987,12 @@ class SettingsDialog(tk.Toplevel):
             self.vars[key] = var
             ttk.Entry(box, textvariable=var, width=46).grid(
                 row=i * 2, column=1, sticky="ew", padx=(T.px(10), 0))
-            ttk.Label(box, text=hint, style="Faint.TLabel").grid(
-                row=i * 2 + 1, column=1, sticky="w", padx=(T.px(10), 0),
-                pady=(0, T.px(8)))
+            hint_lbl = ttk.Label(box, text=hint, style="Faint.TLabel")
+            hint_lbl.grid(row=i * 2 + 1, column=1, sticky="w", padx=(T.px(10), 0),
+                          pady=(0, T.px(8)))
+            if key == "base_url":
+                self._url_hint_label = hint_lbl
+                var.trace_add("write", lambda *_: self._refresh_url_hint())
 
         base = len(rows) * 2
         ttk.Label(box, text="密钥").grid(row=base, column=0, sticky="w")
@@ -850,6 +1000,8 @@ class SettingsDialog(tk.Toplevel):
         self.key_entry = ttk.Entry(box, textvariable=self.key_var, width=46,
                                    show="•")
         self.key_entry.grid(row=base, column=1, sticky="ew", padx=(T.px(10), 0))
+        self.key_var.trace_add("write", lambda *_: self._refresh_url_hint())
+        self._refresh_url_hint()
 
         hint = ("已保存密钥：留空表示不修改。" if self.cfg.key
                 else "本机或内网的 ollama、vLLM 通常不用密钥，留空即可；"
@@ -908,6 +1060,23 @@ class SettingsDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------
 
+    def _refresh_url_hint(self) -> None:
+        """地址 / 密钥一改，就显示实际会连到哪台主机、走不走加密、是否安全。"""
+        label = getattr(self, "_url_hint_label", None)
+        if label is None:
+            return
+        from ..ai import config as aicfg
+
+        url = self.vars["base_url"].get().strip()
+        key = self.key_var.get().strip() or self.cfg.key
+        err = aicfg.check_base_url(url, key)
+        if err:
+            label.configure(text=f"⚠ {err}")
+            return
+        host = aicfg.url_host(url)
+        scheme = "https 加密" if url.lower().startswith("https://") else "http · 本机/内网模型"
+        label.configure(text=f"将连接：{host} · {scheme}")
+
     def _collect(self):
         from ..ai import config as aicfg
 
@@ -941,10 +1110,9 @@ class SettingsDialog(tk.Toplevel):
                 "不用在线功能的话直接关掉窗口，其它页签完全不受影响。",
                 parent=self)
             return False
-        if not cfg.base_url.startswith(("http://", "https://")):
-            messagebox.showwarning("地址不合法",
-                                   "接口地址要以 http:// 或 https:// 开头。",
-                                   parent=self)
+        url_err = aicfg.check_base_url(cfg.base_url, cfg.key)
+        if url_err:
+            messagebox.showwarning("接口地址不安全或写法有误", url_err, parent=self)
             return False
         try:
             aicfg.save(cfg)

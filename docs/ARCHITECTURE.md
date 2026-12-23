@@ -3,9 +3,10 @@
 > 这份文档回答三个问题：**每个模块负责什么**、**模块之间怎么联动**、
 > **为什么这么设计**。想看怎么用请回到 [README](../README.md)。
 
-- 代码规模：约 **12100 行**（含注释与文档字符串）
+- 代码规模：`scg/` 约 **22400 行**（含 `scg/ai/` 约 2200 行与注释、文档字符串）；
+  `tools/` 约 **4900 行**（26 个自检 / 文档 / 辅助脚本，其中 16 个自检由 `run_all.py` 串起来）
 - 覆盖：**4 厂商 × 29 场景 = 116 组**命令模板，**170 条**命令概念详解
-- 运行形态：纯离线的 Windows 桌面程序，Python 3.12 + Tkinter，打包后 11 MB 单文件
+- 运行形态：纯离线的 Windows 桌面程序，Python 3.12 + Tkinter，打包后约 11 MB 单文件
 
 ---
 
@@ -106,43 +107,79 @@
 
 ```
 Yang-SwitchKit/
-├── main.py                  20 行   启动入口
-├── build.py                 77 行   PyInstaller 打包脚本
+├── main.py                  45 行   启动入口（装好全局异常钩子后开窗）
+├── build.py                132 行   PyInstaller 打包脚本（含 exe 版本资源）
+├── .github/workflows/tests.yml     Windows + Python 3.12 跑 run_all --ui 并打包校验 exe
 ├── scg/                             核心包（Switch Config Generator）
-│   ├── __init__.py           8 行   版本号（界面 / 关于框 / 方案文件共用）
-│   ├── model.py            137 行   数据模型：参数/场景/厂商/结果块
+│   ├── __init__.py          10 行   版本号（界面 / 关于框 / 方案文件 / exe 资源共用）
+│   ├── model.py            142 行   数据模型：参数/场景/厂商/结果块（Block.doc 概念键）
 │   ├── ports.py            182 行   端口写法解析与展开
 │   ├── registry.py         883 行   29 个场景的参数定义（唯一的「配置表」）
-│   ├── explain.py         2476 行   170 条命令概念的详解知识库
+│   ├── explain.py         2497 行   170 条命令概念的详解知识库（doc 键优先 + 正则兜底）
 │   ├── verify.py           157 行   正确性核验记录（纯数据）
 │   ├── project.py          237 行   方案文件读写（.json，不依赖界面）
-│   ├── compose.py          150 行   多场景合并整理：去重复的进视图与保存
+│   ├── compose.py          144 行   多场景合并整理：去重复的进视图与保存
+│   ├── convert.py          176 行   一键转换：参数跨厂商搬运 + 端口编号换算
+│   ├── session.py          306 行   界面无关的会话状态：生成 / 脚本拼装 / 方案打包 / 转换
+│   ├── errorlog.py         152 行   出错日志与全局异常钩子（sys / threading / Tk 回调）
+│   ├── rollback.py        1218 行   配置回滚：命令正则表 + 视图树逆向 + 基线恢复
+│   ├── blueprint.py        252 行   整机开局：按依赖顺序重排已生成的场景
+│   ├── audit.py            682 行   配置体检：厂商识别 + 安全规则集
+│   ├── diffcfg.py          335 行   配置对比：展平成路径-取值后做集合比对
+│   ├── diagnose.py         428 行   故障排查：现象到步骤的决策树
+│   ├── snapshot.py         458 行   从现网配置读出 VLAN / Trunk / 管理地址
+│   ├── accept.py           396 行   验收清单：每个场景配完敲什么确认
+│   ├── changekit.py        231 行   变更包：现状/命令/回滚/验收/影响范围打一份
+│   ├── ai/                 约 2200 行  可选增强：自然语言填参数 + 语法校对 + 在线语义（独立包，按需加载）
+│   │   ├── config.py       395 行   设置读写 + 接口地址安全校验（密钥 DPAPI 加密）
+│   │   ├── provider.py     447 行   唯一联网的地方（OpenAI 兼容 / SSE / 取消 / usage / MiniMax 兼容）
+│   │   ├── schema.py       142 行   registry 场景定义 → 模型能读的形式
+│   │   ├── rules.py        637 行   语法与结构校对规则（五类，离线）
+│   │   ├── advise.py       189 行   在线语义补充（体检的第三层）
+│   │   ├── redact.py        87 行   发送前脱敏
+│   │   ├── intent.py       260 行   自然语言 → 场景 + 参数（两轮）
+│   │   └── __init__.py      27 行
 │   ├── vendors/
 │   │   ├── __init__.py      46 行   厂商聚合与分发
-│   │   ├── base.py         516 行   结果构建器 + 各厂商共用的解析工具
-│   │   ├── h3c.py         1464 行   H3C Comware V5/V7
-│   │   ├── huawei.py      1391 行   华为 VRP V5/V8
-│   │   ├── cisco.py       1446 行   思科 IOS 12.x/15.x
-│   │   └── ruijie.py      1403 行   锐捷 RGOS 10.x/11.x
+│   │   ├── base.py         576 行   结果构建器 + 共用解析工具 + 公共骨架（if_blocks / make_generate）
+│   │   ├── h3c.py         1444 行   H3C Comware V5/V7
+│   │   ├── huawei.py      1372 行   华为 VRP V5/V8
+│   │   ├── cisco.py       1430 行   思科 IOS 12.x/15.x
+│   │   └── ruijie.py      1386 行   锐捷 RGOS 10.x/11.x
 │   └── ui/
 │       ├── __init__.py       4 行
-│       ├── window.py      1378 行   主窗口：布局、交互、渲染、方案存取
-│       ├── dnd.py         149 行   文件拖放（Win32 窗口过程子类化）
-│       ├── theme.py        305 行   双主题调色板 + ttk 样式
+│       ├── window.py      3081 行   主窗口：8 个页面、布局、交互、渲染、主题重建与视图恢复
+│       ├── ai_page.py     1443 行   AI 助手页：线程 / 取消 / 进度 / 用量 / 快照 / 现网导入
+│       ├── dnd.py          149 行   文件拖放（Win32 窗口过程子类化）
+│       ├── theme.py        315 行   双主题调色板 + ttk 样式
 │       └── dpi.py           46 行   高 DPI 适配
 ├── tests/
 │   └── golden/                     232 份生成快照（回归比对基线）
-├── tools/
+├── tools/                          约 4900 行，26 个自检 / 文档 / 辅助脚本
+│   ├── run_all.py           97 行   一键跑全套自检（--ui 连界面冒烟）
 │   ├── smoke_test.py        61 行   4 × 29 全组合冒烟测试
 │   ├── golden_test.py      274 行   快照回归 + 详解覆盖率 + 校验断言
 │   ├── project_test.py     169 行   方案文件往返与容错（不需要图形环境）
-│   ├── ui_smoke.py         131 行   界面接线冒烟（无图形环境时跳过）
-│   ├── verify_exe.py       114 行   验证打包产物能启动（不截图）
-│   ├── wincap.py           126 行   PrintWindow 抓窗口自身画面
+│   ├── compose_test.py     140 行   多场景合并整理
+│   ├── convert_test.py     132 行   端口换算规则 + 转换后端到端
+│   ├── changekit_test.py   171 行   变更包五段内容与边界
+│   ├── snapshot_test.py    317 行   现网配置解析（四家）
+│   ├── test_rollback.py    124 行   回滚推导与基线恢复
+│   ├── test_blueprint.py    93 行   整机开局依赖顺序
+│   ├── test_audit.py       205 行   安全体检规则
+│   ├── test_baseline.py    149 行   基线恢复与已知错误回归
+│   ├── ai_test.py          580 行   AI 离线自检（规则 / 脱敏 / 解析 / 地址安全 / 取消 / usage / 红线）
+│   ├── errorlog_test.py     93 行   日志写入 / 滚动 / 写失败 / 钩子幂等
+│   ├── contract_test.py    234 行   注册表 / 厂商 / 公共层 / 详解 doc 键 / 会话契约
+│   ├── view_audit.py       113 行   视图位置审计（思科 / 锐捷）
+│   ├── ui_smoke.py         355 行   界面冒烟（接线 / 生成全部 / 筛选导航 / 主题保持 / AI 取消 / 方案）
+│   ├── verify_exe.py       116 行   验证打包产物能启动（不截图）
+│   ├── wincap.py           189 行   PrintWindow 抓窗口自身画面
 │   ├── make_icon.py        106 行   用代码画 ico
-│   └── shot.py              61 行   界面截图（开发自检用）
+│   ├── shot.py / shot_project.py / shot_article.py / export_web.py / md_to_*.py   截图与文档派生工具
 └── assets/
     └── app.ico                      图标（由 make_icon.py 生成）
+```
 ```
 
 ---
@@ -267,7 +304,7 @@ _VENDOR_SEP = {"ruijie": " "}    # 锐捷的接口名与编号之间有空格：
 
 ---
 
-### 4.5 `scg/vendors/base.py` —— 共用构建器与解析工具（415 行）
+### 4.5 `scg/vendors/base.py` —— 共用构建器、解析工具与厂商骨架（576 行）
 
 四家厂商模块都 `import base as B`，这里是「不要每家重写一遍」的那一层。
 
@@ -300,7 +337,7 @@ return b.done()                                  # 拿到 GenResult
 
 ---
 
-### 4.6 `scg/vendors/{h3c,huawei,cisco,ruijie}.py` —— 四厂商命令库（约 5700 行）
+### 4.6 `scg/vendors/{h3c,huawei,cisco,ruijie}.py` —— 四厂商命令库（约 5600 行）
 
 四个文件结构完全对称，每个约 1420 行：
 
@@ -359,7 +396,7 @@ def _port_security(p, scenario):
 
 ---
 
-### 4.7 `scg/explain.py` —— 命令详解知识库（2476 行）
+### 4.7 `scg/explain.py` —— 命令详解知识库（2497 行）
 
 **全项目最大的单文件**，也是最核心的设计。它解决一个矛盾：
 
@@ -466,7 +503,7 @@ def scale_for(root) -> float:    # 返回 96 DPI = 1.0 的缩放系数
 
 ---
 
-### 4.10 `scg/ui/theme.py` —— 双主题调色板（305 行）
+### 4.10 `scg/ui/theme.py` —— 双主题调色板（315 行）
 
 两套完整调色板 + 一个 `apply()`：
 
@@ -501,7 +538,11 @@ def px(value) -> int:              # 96 DPI 设计值 → 当前屏幕像素
 
 ---
 
-### 4.11 `scg/ui/window.py` —— 主窗口（1087 行）
+### 4.11 `scg/ui/window.py` —— 主窗口（3081 行）
+
+> 3.x 起窗口扩到 8 个页签（新增配置体检 / 配置对比 / 故障排查），参数区新增
+> 搜索 / 分组 / 跳转工具条；下文示意图写的是最初的 4 页签骨架，结构原理一致，
+> 模块行数与最新清单以顶部目录为准。
 
 界面层唯一的实体。结构对齐参考应用的「一键生成配置命令」模块：
 
@@ -650,7 +691,7 @@ from_file(path) -> (Project, [警告])    # 编码 / IO 错误也转成 ProjectE
 
 ---
 
-### 4.14 `tools/` —— 九个自检脚本
+### 4.14 `tools/` —— 二十余个自检与辅助脚本
 
 | 脚本 | 怎么用 | 保证什么 |
 |---|---|---|
@@ -659,7 +700,12 @@ from_file(path) -> (Project, [警告])    # 编码 / IO 错误也转成 ProjectE
 | `compose_test.py` | `python tools/compose_test.py` | 多场景合并的整理逻辑，四家各一遍；单场景输出不许变 |
 | `view_audit.py` | `python tools/view_audit.py` | 状态机走一遍脚本，抓「特权命令在配置视图里执行」，思科锐捷专用 |
 | `project_test.py` | `python tools/project_test.py` | 方案文件往返一致、坏文件被正确拒绝（27 项，不需要图形环境） |
-| `ui_smoke.py` | `python tools/ui_smoke.py` | 改参数 → 存方案 → 清空 → 打开 的接线（无图形环境自动跳过） |
+| `changekit_test.py` / `snapshot_test.py` / `test_rollback.py` / `test_blueprint.py` / `test_audit.py` / `test_baseline.py` | `python tools/<name>.py` | 变更包、现网解析、回滚、整机开局、安全体检、基线回归 |
+| `ai_test.py` | `python tools/ai_test.py` | AI 离线自检：规则召回、脱敏、SSE / usage / 取消、地址安全、红线静态检查（107 项） |
+| `errorlog_test.py` | `python tools/errorlog_test.py` | 日志写入 / 滚动 / 写失败不抛异常 / 钩子幂等（临时 APPDATA） |
+| `contract_test.py` | `python tools/contract_test.py` | 注册表、厂商 `_HANDLERS` 对齐、公共层 if_blocks、详解 doc 键、Session 契约 |
+| `run_all.py` | `python tools/run_all.py [--ui]` | 一键跑以上全部（`--ui` 加界面冒烟），失败退出码 1 |
+| `ui_smoke.py` | `python tools/ui_smoke.py` | 接线与交互：生成全部 / 重启确认 / 默认标注 / 搜索筛选与跳转 / 主题保持 / AI 取消 / 设置校验 / 方案往返（无图形环境自动跳过） |
 | `verify_exe.py` | `python tools/verify_exe.py <exe>` | 打包产物能起来、窗口标题对、尺寸合理、**不留孤儿进程** |
 | `wincap.py` | 被其它脚本 import | 用 `PrintWindow` 只抓窗口自身画面 |
 | `shot.py` | 开发自检 | 截 4 张图看视觉效果 |
@@ -674,7 +720,7 @@ from_file(path) -> (Project, [警告])    # 编码 / IO 错误也转成 ProjectE
 
 ---
 
-### 4.15 `build.py` —— 打包（77 行）
+### 4.15 `build.py` —— 打包（132 行）
 
 ```
 1. 检查 PyInstaller（缺了就给带阿里云镜像的安装命令）
@@ -793,6 +839,9 @@ hit, total, miss = explain.coverage(vendor_key, result)
 ```
 
 它把生成结果里每一行拿去匹配概念，返回覆盖率和**未识别的行**。
+匹配优先用生成时标注的 `Block.doc` 概念键（巡检场景七类块已全部标注），
+没标注时再退回 `explain.py` 的正则；`match()` 带 LRU 缓存，同一行反复渲染不重复扫模式表。
+`Session.coverage()` 再把一次刷新的覆盖率结果缓存下来，脚本区与详解页共用同一份。
 自检脚本对 4 厂商全场景跑一遍，要求 **100%**：
 
 ```
@@ -845,12 +894,36 @@ def _toggle_theme(self):
 ```
 
 `_build_all()` 的第一件事就是 `for child in self.root.children: child.destroy()`，
-然后重新走一遍 5.1 的建界面链路。
+然后重新走一遍 5.1 的建界面链路。重建前会 `_snapshot_ai()` 留下 AI 页状态，
+重建后补一轮 `_update_card_state()`（卡片状态行不会丢）并重新应用搜索 / 分组筛选。
 
-**数据为什么不会丢**：`store` / `results` / `order` / `errors` 是 `App` 的普通字典，
-不属于任何控件，重建后照样在；`_restore_fields()` 会把值填回新控件。
-`show_comment` / `doc_mode` / `vendor_var` 这几个 `tk.Variable` 在 `__init__` 里创建，
+**数据为什么不会丢**：`store` / `results` / `order` / `errors` 放在 `scg/session.py` 的
+`Session` 对象里（`App` 用同名 property 转发），不属于任何控件，重建后照样在；
+`_restore_fields()` 会把值填回新控件。`show_comment` / `doc_mode` / `vendor_var` /
+`search_var` / `group_var` / `nav_var` 这几个 `tk.Variable` 在 `__init__` 里创建，
 也没跟着控件销毁。
+
+**视图状态也会恢复**：`_toggle_theme()` 重建前用 `_capture_view()` 记下当前页签、
+`canvas` / `out` / `doc` / `audit_in` / `audit_out` / `diff_out` / `diag_out` / `verify_text` /
+`help_text` 的滚动位置、主页面与 AI 页两处分栏的 sash 位置，以及焦点控件的子控件索引路径；
+重建后 `_restore_view()` 按路径恢复，分栏位置经 `_pending_sash` / `_pending_ai_sash`
+交给延迟执行的 `_set_sash` / `_set_result_sash`。AI 页的输入框、解析结果（`dump` 连标签
+一起保存 / 回填）、命令区本端/对端文本、厂商选择与状态行由 `AIPage.snapshot_state()` /
+`restore_state()` 负责。
+
+**配套模块 `scg/session.py`（306 行）** 持有 `store` / `results` / `errors` / `order` /
+`convert_note` 与 `generate()`、`script_text()`、`plain_text()`、`merged()`、
+`coverage()`（失效缓存）、`to_project()` / `load_project()`、`convert_to()`；
+不 import tkinter、不弹窗，`tools/contract_test.py` 可在无图形环境直接验证。
+默认参数判定 `is_default_params()` 也在这里（勾选框 "0" 与收集值 "" 归一到同一回事），
+供「生成全部只挑改过参数的场景」与脚本区 `[默认参数]` 标注共用。
+
+**配套模块 `scg/errorlog.py`（152 行）** 把主线程（`sys.excepthook`）、后台线程
+（`threading.excepthook`）和 Tk 回调（`App.__init__` 里 `errorlog.install(self)` 接管
+`report_callback_exception`）的未捕获异常追加到
+`%APPDATA%\YangSwitchKit\logs\error.log`（超过 512 KB 滚成 `error.log.1`）。
+只记时间、版本、上下文与 traceback，不记参数值、配置内容或密钥；写日志失败静默返回空串。
+使用说明页顶部的「打开日志目录」按钮走这里的 `open_log_dir()`。
 
 ---
 
