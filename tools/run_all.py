@@ -11,10 +11,19 @@ APPDATA）。任一失败退出码为 1，方便直接挂进 CI 或本地提交�
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import sys
 import time
+
+# Windows CI（英文系统）的控制台默认 cp1252，中文和 ✓ 会直接编码失败；
+# 统一把本进程与子进程的输出编码钉成 UTF-8
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
@@ -43,10 +52,11 @@ UI = ("ui_smoke", "界面冒烟（接线 / 生成全部 / 筛选导航 / 主题�
 def run_one(name: str, desc: str) -> bool:
     script = TOOLS / f"{name}.py"
     start = time.perf_counter()
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     proc = subprocess.run(
         [sys.executable, str(script)],
         cwd=str(ROOT), capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
+        encoding="utf-8", errors="replace", env=env,
     )
     cost = time.perf_counter() - start
     output = (proc.stdout or "") + (proc.stderr or "")
